@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+services:
+  bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: bridge:latest
+    container_name: bridge
+    restart: unless-stopped
+
+    # Reaches asr/'s and nmt/'s published host ports -- both are separate
+    # containers, not composed together here.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    environment:
+      TRANSLATE_ORCHESTRATOR_ASR_URL: ${ASR_URL:-ws://host.docker.internal:9413/v1/realtime}
+      TRANSLATE_ORCHESTRATOR_TRANSLATION_URL: ${TRANSLATION_URL:-ws://host.docker.internal:9414/v1/translation}
+
+    ports:
+      - "${BRIDGE_PORT:-9415}:8200"
+
+    volumes:
+      - ./logs:/app/logs
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8200/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
