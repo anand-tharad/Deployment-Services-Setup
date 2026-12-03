@@ -116,6 +116,16 @@ curl http://127.0.0.1:9414/health
 curl -X POST http://127.0.0.1:9414/v1/translate -H 'Content-Type: application/json' \
     -d '{"text": "मुझे चार दिन से बुखार है"}'
 ```
+**On DGX 3 (this box)**, the real, already-confirmed-working `.env` --
+both backends' paths can sit in the same file at once, since Compose only
+ever reads the one belonging to whichever `--profile` you actually start:
+
+    cat > .env <<'EOF'
+    ONNX_MODEL_DIR=/home/user1/NeMo/IndicLLM_Awadhi/onnx_fp16_v20
+    ONNX_TOKENIZER_DIR=/home/user1/NeMo/IndicLLM_Awadhi/checkpoint_hindi_fp16_v20
+    VLLM_MODEL_PATH=/home/user1/nmt/bodhan-ai-translate
+    SERVICE_PORT=9414
+    EOF
 
 ### 3. `bridge/` (optional -- standalone/dev testing only)
 
