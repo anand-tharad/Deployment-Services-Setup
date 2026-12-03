@@ -1,0 +1,6 @@
+# Orchestrator runtime. The ASR engine itself is the native library
+# (libnemo_speech_asr_c.so), reached through ctypes -- not a Python package.
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
+websockets>=12,<18

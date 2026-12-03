@@ -1,0 +1,327 @@
+# SPDX-License-Identifier: Apache-2.0
+"""RC6 fallback client: an independent nemo-speech serve process over WebSocket.
+
+Why WebSocket and not POST /v1/audio/transcriptions: the HTTP file endpoint
+decodes through Recognizer::recognize, which routes normal-length audio to the
+offline runner at the model's baked offline att_context_size. It ignores
+asr.streaming.rnnt_right_context entirely, so an RC6 server reached that way
+would not actually be running at right context 6. Only the realtime WebSocket
+drives CacheStreamRunner.
+
+Protocol (server/http/http_server.cpp:1100-1185):
+  -> session.update              first message; config freezes once audio starts
+  -> binary frames               raw PCM16 at the declared sample_rate
+  -> input_audio_buffer.commit   flush the tail and finish the stream
+  <- conversation.item.input_audio_transcription.delta      (incremental text)
+  <- conversation.item.input_audio_transcription.completed  (final)
+  <- input_audio_buffer.committed
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+try:
+    import websockets
+except ImportError:  # surfaced at startup, not mid-request
+    websockets = None
+
+
+class Rc6Unavailable(RuntimeError):
+    """RC6 could not be reached, or the breaker is open. Not a client error."""
+
+
+@dataclass
+class Rc6Result:
+    text: str
+    elapsed_s: float
+    finals: int = 0
+
+
+@dataclass
+class CircuitBreaker:
+    """Stops a dead RC6 from adding its full timeout to every empty-primary
+    request. Opens after `threshold` consecutive failures, half-opens after
+    `cooldown_s` so recovery needs no restart."""
+
+    threshold: int = 5
+    cooldown_s: float = 30.0
+    _failures: int = field(default=0, init=False)
+    _opened_at: float = field(default=0.0, init=False)
+
+    @property
+    def open(self) -> bool:
+        if self._failures < self.threshold:
+            return False
+        if time.monotonic() - self._opened_at >= self.cooldown_s:
+            return False  # half-open: allow one probe
+        return True
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._opened_at = 0.0
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._failures >= self.threshold:
+            self._opened_at = time.monotonic()
+
+    def state(self) -> str:
+        if self.open:
+            return "open"
+        return "half-open" if self._failures >= self.threshold else "closed"
+
+
+@dataclass
+class Rc6Event:
+    """One thing RC6 said: a revised partial, or a committed final."""
+
+    is_final: bool
+    text: str
+
+
+class Rc6LiveStream:
+    """A persistent RC6 session fed incrementally.
+
+    Rc6Client.transcribe posts a complete recording and waits; this keeps the
+    socket open so audio can be pushed as it arrives and partials forwarded as
+    they appear. Same protocol, different interaction mode -- which is the
+    point: neither engine should be fixed to one or the other.
+
+    Turn boundaries are the caller's, via commit(). RC6 is launched with its
+    own endpointing disabled, and a forced boundary works regardless of that
+    setting, so the caller's notion of a turn is the one that applies.
+    """
+
+    def __init__(self, url: str, sample_rate: int, language: str, frame_ms: int = 160):
+        self.url = url
+        self.sample_rate = sample_rate
+        self.language = language
+        self.frame_ms = frame_ms
+        self._socket = None
+        self._reader = None
+        self._events: "asyncio.Queue[Rc6Event]" = asyncio.Queue()
+        self._partial = ""
+        self._failure: Optional[str] = None
+
+    async def open(self) -> None:
+        if websockets is None:
+            raise Rc6Unavailable("the websockets package is not installed")
+        kwargs = {"max_size": None}
+        # The header keyword was renamed across websockets releases.
+        try:
+            params = inspect.signature(websockets.connect).parameters
+            name = ("additional_headers" if "additional_headers" in params
+                    else "extra_headers" if "extra_headers" in params else None)
+            if name:
+                kwargs[name] = {"ngrok-skip-browser-warning": "true"}
+        except (TypeError, ValueError):
+            pass
+        try:
+            self._socket = await websockets.connect(self.url, **kwargs)
+        except Exception as error:
+            raise Rc6Unavailable("could not open RC6 stream: %s: %s"
+                                 % (type(error).__name__, error))
+        await self._socket.send(json.dumps({
+            "type": "session.update",
+            "session": {
+                "sample_rate": self.sample_rate,
+                "language": self.language,
+                "automatic_punctuation": True,
+                "word_timestamps": False,
+            },
+        }))
+        self._reader = asyncio.create_task(self._read())
+
+    async def _read(self) -> None:
+        try:
+            async for raw in self._socket:
+                if isinstance(raw, (bytes, bytearray)):
+                    continue
+                event = json.loads(raw)
+                kind = event.get("type", "")
+                if kind.endswith(".delta"):
+                    # Deltas are incremental, not snapshots.
+                    self._partial += event.get("delta", "")
+                    self._events.put_nowait(Rc6Event(False, self._partial))
+                elif kind.endswith(".completed"):
+                    self._partial = ""
+                    self._events.put_nowait(
+                        Rc6Event(True, (event.get("transcript") or "").strip()))
+                elif kind == "error":
+                    self._failure = (event.get("error") or {}).get("message", "RC6 error")
+                    return
+        except Exception as error:
+            self._failure = "%s: %s" % (type(error).__name__, error)
+
+    def _check(self) -> None:
+        if self._failure:
+            raise Rc6Unavailable(self._failure)
+
+    async def push(self, pcm16: bytes) -> List[Rc6Event]:
+        self._check()
+        if not self._socket:
+            raise Rc6Unavailable("RC6 stream is not open")
+        frame = max(2, (self.sample_rate * self.frame_ms // 1000) * 2)
+        for offset in range(0, len(pcm16), frame):
+            await self._socket.send(pcm16[offset:offset + frame])
+        return self.drain()
+
+    def drain(self) -> List[Rc6Event]:
+        out = []
+        while not self._events.empty():
+            out.append(self._events.get_nowait())
+        return out
+
+    async def commit(self, timeout: float = 10.0) -> List[Rc6Event]:
+        """End the turn and wait for its final.
+
+        RC6's commit resets its stream, so the next turn starts with fresh
+        acoustic context. That is a real difference from the local recognizer,
+        whose forced boundary keeps the encoder cache.
+        """
+        self._check()
+        await self._socket.send(json.dumps({"type": "input_audio_buffer.commit"}))
+        collected = []
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            self._check()
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise Rc6Unavailable("RC6 did not return a final within %.1fs" % timeout)
+            try:
+                event = await asyncio.wait_for(self._events.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                raise Rc6Unavailable("RC6 did not return a final within %.1fs" % timeout)
+            collected.append(event)
+            if event.is_final:
+                return collected
+
+    async def close(self) -> None:
+        if self._reader and not self._reader.done():
+            self._reader.cancel()
+        if self._socket:
+            with contextlib.suppress(Exception):
+                await self._socket.close()
+        self._socket = None
+
+
+class Rc6Client:
+    def __init__(self, config) -> None:
+        self.config = config
+        self.breaker = CircuitBreaker(
+            threshold=config.breaker_threshold, cooldown_s=config.breaker_cooldown_s
+        )
+        self._slots = asyncio.Semaphore(max(1, config.max_concurrency))
+
+    def _url(self) -> str:
+        url = self.config.url
+        if url.startswith("https://"):
+            url = "wss://" + url[len("https://"):]
+        elif url.startswith("http://"):
+            url = "ws://" + url[len("http://"):]
+        if self.config.api_key:
+            # Realtime routes accept the key as a query parameter; a WebSocket
+            # handshake cannot carry an Authorization header from a browser,
+            # and the server supports both.
+            url += ("&" if "?" in url else "?") + "api_key=" + self.config.api_key
+        return url
+
+    async def transcribe(
+        self, pcm16: bytes, sample_rate: int, language: str, request_id: str = ""
+    ) -> Rc6Result:
+        if websockets is None:
+            raise Rc6Unavailable("the websockets package is not installed")
+        if not self.config.enabled:
+            raise Rc6Unavailable("RC6 is disabled by configuration")
+        if self.breaker.open:
+            raise Rc6Unavailable("RC6 circuit breaker is open")
+
+        started = time.monotonic()
+        try:
+            async with self._slots:
+                text, finals = await asyncio.wait_for(
+                    self._run(pcm16, sample_rate, language, request_id),
+                    timeout=self.config.timeout_s,
+                )
+        except asyncio.TimeoutError:
+            self.breaker.record_failure()
+            raise Rc6Unavailable("RC6 timed out after %.1fs" % self.config.timeout_s)
+        except Rc6Unavailable:
+            self.breaker.record_failure()
+            raise
+        except Exception as error:
+            self.breaker.record_failure()
+            raise Rc6Unavailable("RC6 failed: %s: %s" % (type(error).__name__, error))
+
+        self.breaker.record_success()
+        return Rc6Result(text=text, elapsed_s=time.monotonic() - started, finals=finals)
+
+    async def _run(self, pcm16, sample_rate, language, request_id):
+        frame_bytes = max(2, (sample_rate * self.config.frame_ms // 1000) * 2)
+        finals: List[str] = []
+        partial = ""
+
+        async with websockets.connect(self._url(), max_size=None) as socket:
+            await socket.send(json.dumps({
+                "type": "session.update",
+                "session": {
+                    "sample_rate": sample_rate,
+                    "language": language,
+                    "automatic_punctuation": True,
+                    "word_timestamps": False,
+                },
+            }))
+
+            async def receive() -> None:
+                nonlocal partial
+                async for raw in socket:
+                    if isinstance(raw, (bytes, bytearray)):
+                        continue
+                    event = json.loads(raw)
+                    kind = event.get("type", "")
+                    if kind.endswith(".delta"):
+                        # Deltas are incremental, not snapshots.
+                        partial += event.get("delta", "")
+                    elif kind.endswith(".completed"):
+                        text = (event.get("transcript") or "").strip()
+                        if text:
+                            finals.append(text)
+                        partial = ""
+                    elif kind == "input_audio_buffer.committed":
+                        return
+                    elif kind == "error":
+                        message = (event.get("error") or {}).get("message", raw)
+                        raise Rc6Unavailable("RC6 reported: %s" % message)
+
+            reader = asyncio.create_task(receive())
+            try:
+                # Replay the recording as ordered frames. No pacing: RC6 is a
+                # batch fallback, not a live microphone, and sleeping here would
+                # add the clip's whole duration to the request.
+                for offset in range(0, len(pcm16), frame_bytes):
+                    if reader.done():
+                        break
+                    await socket.send(pcm16[offset:offset + frame_bytes])
+                if not reader.done():
+                    await socket.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                await reader
+            finally:
+                if not reader.done():
+                    reader.cancel()
+
+        return " ".join(finals).strip(), len(finals)
+
+    def status(self) -> dict:
+        return {
+            "enabled": self.config.enabled,
+            "mode": self.config.mode,
+            "url": self.config.url,
+            "breaker": self.breaker.state(),
+        }

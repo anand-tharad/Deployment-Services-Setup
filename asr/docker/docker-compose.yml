@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The whole ASR stack this project manages: RC6 and the orchestrator, both
+# supervised inside one container by docker/entrypoint.sh. See
+# docker/Dockerfile for why RC6 is no longer a separate out-of-container
+# process the way an earlier version of this file had it.
+#
+#   ./docker/build.sh && docker compose -f docker/docker-compose.yml up -d
+#   curl http://127.0.0.1:8090/ready
+#
+# CUDA_ARCH is not meant to be typed by hand -- ./docker/build.sh detects it
+# from the actual GPU (nvidia-smi --query-gpu=compute_cap) and exports it
+# before calling `docker compose build`. Running `docker compose build`
+# directly without that script requires CUDA_ARCH to already be set in the
+# environment.
+services:
+  orchestrator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        CUDA_ARCH: ${CUDA_ARCH:?run ./docker/build.sh instead of docker compose build directly, or export CUDA_ARCH yourself (nvidia-smi --query-gpu=compute_cap --format=csv,noheader, dot removed)}
+    image: nemotron-orchestrator:latest
+    container_name: nemotron-orchestrator
+    restart: unless-stopped
+
+    # RC3 (in-process) AND RC6 (now started inside this same container by
+    # docker/entrypoint.sh) both need the GPU -- unlike indic-translate-
+    # stream's own compose file, which deliberately has no GPU reservation
+    # at all. See docker/Dockerfile for why this one differs.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+    environment:
+      NEMOTRON_SERVER_LANGUAGE: ${NEMOTRON_SERVER_LANGUAGE:-hi-IN}
+      # No default: this must point at the GGUF under the /models mount
+      # below. A missing value fails loudly in docker/entrypoint.sh rather
+      # than starting against nothing. The same file is used for RC6 inside
+      # the container too (same weights, matching nemo_speech_multi.yaml's
+      # own `model_path: "${NEMOTRON_RC3_MODEL_PATH}"` on bare metal).
+      NEMOTRON_RC3_MODEL_PATH: ${NEMOTRON_RC3_MODEL_PATH:?set NEMOTRON_RC3_MODEL_PATH to the in-container GGUF path, e.g. /models/from-spark-finetune_hi/new-2-q8_0.gguf}
+
+    ports:
+      - "${NEMOTRON_SERVER_PORT:-8090}:8090"
+      # :8082 (RC6) is NOT published -- loopback-only inside the container,
+      # same as it is on bare metal.
+
+    # The model directory, read-only -- the image itself ships no weights.
+    # Point MODEL_DIR at whatever host directory holds the GGUF named in
+    # NEMOTRON_RC3_MODEL_PATH above.
+    volumes:
+      - ${MODEL_DIR:-/home/user1/ASR/anand/exp/models}:/models:ro
+      - ./logs:/app/logs
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
