@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# vLLM (serving bodhan-ai/indic-translate) AND the translation service, in
+# one container -- see the plan's Context section for the tradeoff this
+# accepts: restarting the service also restarts vLLM, which means reloading
+# ~15 GB. On bare metal (scripts/stack restart) that reload never happens --
+# this is the real cost of the merge decision, concentrated here rather than
+# in Dockerfile.onnx, where the same merge costs seconds instead of minutes.
+#
+#   docker build -f docker/Dockerfile.vllm -t nmt-vllm:latest ..
+#   docker run --rm --gpus all -p 8100:8100 \
+#       -v /path/to/bodhan-ai-translate:/models/vllm:ro \
+#       -e TRANSLATE_MODEL_PATH=/models/vllm \
+#       nmt-vllm:latest
+#
+# Then: curl http://127.0.0.1:8100/health
+#
+# ---------------------------------------------------------------------------
+# Why this is a SEPARATE image from Dockerfile.onnx, not one image with a
+# mode switch
+# ---------------------------------------------------------------------------
+#
+# vLLM needs a transformers version new enough for Gemma 4 (5.16.1 on
+# edgexpert); the ONNX backend's checkpoint needs transformers==4.41.2
+# pinned -- confirmed incompatible in the same Python environment this
+# session (that's why onnx-serve got its own conda env on bare metal,
+# separate from nmt-serve). One image with both installed would just
+# reproduce that conflict inside a container instead of across two conda
+# envs.
+#
+# ---------------------------------------------------------------------------
+# What runs inside
+# ---------------------------------------------------------------------------
+#
+#   :8100  the translation service -- published. /health reports the
+#          backend's own health transitively (service/app.py's /health
+#          calls backend.health()), so one healthcheck covers both
+#          processes.
+#   model server's own internal port -- NOT published, same reasoning as
+#          Dockerfile.onnx and asr/'s internal-only RC6 port.
+#
+# No CUDA *devel* toolchain needed -- vLLM ships prebuilt CUDA kernels, it
+# doesn't compile anything at install time. The runtime CUDA image is
+# enough, same reasoning as Dockerfile.onnx and asr/docker/Dockerfile's
+# runtime stage.
+
+ARG CUDA_VERSION=13.0.0
+ARG UBUNTU_VERSION=24.04
+
+FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# transformers is NOT pinned here, deliberately -- vllm's own dependency
+# resolution picks a compatible version (5.16.1 on edgexpert, needed for the
+# Gemma 4 processor), the same way it does in the bare-metal nmt-serve conda
+# env. Pinning it here would risk silently fighting vllm's own requirement.
+COPY requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages \
+        -r /tmp/requirements.txt \
+        vllm
+
+WORKDIR /app
+COPY indic_translate_stream/ /app/indic_translate_stream/
+COPY docker/entrypoint-model.sh /app/docker-entrypoint.sh
+
+RUN if ! id -u 1000 >/dev/null 2>&1; then \
+        useradd --uid 1000 --create-home --shell /bin/bash nmt; \
+    fi \
+    && mkdir -p /app/logs /models \
+    && chown -R 1000:1000 /app /models \
+    && chmod +x /app/docker-entrypoint.sh
+
+# GPU_MEMORY_UTILIZATION defaults to vLLM's own 0.90 here, not edgexpert's
+# 0.22 -- that lower value exists on bare metal only because the box shares
+# its GPU with other work (the ASR orchestrator, other tenants). Override it
+# per deployment with `docker run -e GPU_MEMORY_UTILIZATION=0.22`; baking
+# edgexpert's own tuning into this image would silently mis-size a different
+# box's container.
+ENV MODEL_KIND=vllm \
+    MODEL_PORT=8091 \
+    TRANSLATE_SERVICE_PORT=8100 \
+    TRANSLATE_SERVICE_HOST=0.0.0.0 \
+    TRANSLATE_BACKEND_MODEL=indic-translate \
+    MAX_MODEL_LEN=16384 \
+    MAX_NUM_SEQS=32 \
+    GPU_MEMORY_UTILIZATION=0.90 \
+    TENSOR_PARALLEL_SIZE=1 \
+    VLLM_USE_DEEP_GEMM=0 \
+    PYTHONUNBUFFERED=1
+
+USER 1000:1000
+WORKDIR /app
+
+EXPOSE 8100
+# The model server's own port is deliberately not EXPOSEd -- internal only.
+
+# start-period is long -- vLLM can take ~2.5 minutes to load 15 GB on this
+# hardware, and the healthcheck's own grace period has to outlast that or
+# docker reports the container unhealthy while it's still loading normally.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=240s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${TRANSLATE_SERVICE_PORT}/health" || exit 1
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

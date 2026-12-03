@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Two profiles, never run together -- exactly one backend is ever "the one
+# that's loaded", matching backend.kind on bare metal. Bringing up one
+# profile never builds or touches the other's image, dependencies, or GPU
+# memory.
+#
+#   docker compose -f docker/docker-compose.yml --profile onnx up -d --build
+#   docker compose -f docker/docker-compose.yml --profile vllm up -d --build
+#   curl http://127.0.0.1:9414/health
+#
+# SERVICE_PORT defaults to 9414, NOT 8100 -- 8100 is the live bare-metal
+# translation service's port on edgexpert. Check `ss -ltn` for whatever box
+# this actually runs on before trusting 9414 is free there too; asr/ hit
+# exactly this collision on its own default port and had to remap.
+#
+# Needs a docker/.env (gitignored, same as asr/) with at minimum:
+#   ONNX_MODEL_DIR=/path/to/onnx_fp16_v20
+#   ONNX_TOKENIZER_DIR=/path/to/checkpoint_hindi_fp16_v20
+# or, for the vllm profile:
+#   VLLM_MODEL_PATH=/path/to/bodhan-ai-translate
+services:
+  nmt-onnx:
+    profiles: ["onnx"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.onnx
+    image: nmt-onnx:latest
+    container_name: nmt-onnx
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+    environment:
+      TRANSLATE_ONNX_MODEL_DIR: /models/onnx
+      TRANSLATE_ONNX_TOKENIZER_DIR: /models/tokenizer
+
+    ports:
+      - "${SERVICE_PORT:-9414}:8100"
+
+    volumes:
+      - ${ONNX_MODEL_DIR:?set ONNX_MODEL_DIR to the exported onnx_fp16_v20 directory}:/models/onnx:ro
+      - ${ONNX_TOKENIZER_DIR:?set ONNX_TOKENIZER_DIR to the checkpoint directory carrying the tokenizer}:/models/tokenizer:ro
+      - ./logs:/app/logs
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  nmt-vllm:
+    profiles: ["vllm"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.vllm
+    image: nmt-vllm:latest
+    container_name: nmt-vllm
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+    environment:
+      TRANSLATE_MODEL_PATH: /models/vllm
+      # This box shares its GPU with other work, so vLLM's own 0.90 default
+      # (baked into Dockerfile.vllm for a dedicated box) is too high here --
+      # override per deployment rather than editing the image.
+      GPU_MEMORY_UTILIZATION: ${VLLM_GPU_MEMORY_UTILIZATION:-0.22}
+
+    ports:
+      - "${SERVICE_PORT:-9414}:8100"
+
+    volumes:
+      - ${VLLM_MODEL_PATH:?set VLLM_MODEL_PATH to the bodhan-ai-translate checkpoint directory}:/models/vllm:ro
+      - ./logs:/app/logs
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 240s
+      retries: 3

@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The ONNX model server (the fine-tuned IndicTrans2 checkpoint) AND the
+# translation service, in one container -- see the plan's Context section
+# for why this is a deliberate departure from
+# indic-translate-stream/docker/Dockerfile (which keeps the model server
+# fully external): decided explicitly, with the tradeoff that restarting
+# the service also restarts the model server. For ONNX that reload is
+# seconds, not the ~2.5 minutes vLLM's Dockerfile.vllm pays for the same
+# choice -- see that file for why it's a bigger deal there.
+#
+#   docker build -f docker/Dockerfile.onnx -t nmt-onnx:latest ..
+#   docker run --rm --gpus all -p 8100:8100 \
+#       -v /path/to/onnx_fp16_v20:/models/onnx:ro \
+#       -v /path/to/checkpoint_hindi_fp16_v20:/models/tokenizer:ro \
+#       -e TRANSLATE_ONNX_MODEL_DIR=/models/onnx \
+#       -e TRANSLATE_ONNX_TOKENIZER_DIR=/models/tokenizer \
+#       nmt-onnx:latest
+#
+# Then: curl http://127.0.0.1:8100/health
+#
+# ---------------------------------------------------------------------------
+# Why this needs a GPU reservation (unlike indic-translate-stream's own
+# service+bridge container, which deliberately has none)
+# ---------------------------------------------------------------------------
+#
+# The ONNX Runtime sessions run inference on the GPU inside THIS process --
+# unlike the bridge, this is not a pure HTTP client of something external.
+#
+# ---------------------------------------------------------------------------
+# What runs inside
+# ---------------------------------------------------------------------------
+#
+#   :8100  the translation service -- published. /health reports the
+#          backend's own health transitively (service/app.py's /health
+#          calls backend.health()), so one healthcheck covers both
+#          processes.
+#   model server's own internal port -- NOT published. Nothing outside this
+#          container talks to the model server directly, same reasoning
+#          asr/'s RC6 port being internal-only follows.
+#
+# No CUDA *devel* toolchain needed -- nothing compiles from source here,
+# onnxruntime-gpu ships a prebuilt wheel. The runtime CUDA image is enough,
+# same reasoning as asr/docker/Dockerfile's runtime stage.
+
+ARG CUDA_VERSION=13.0.0
+ARG UBUNTU_VERSION=24.04
+
+FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev build-essential curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Two dependency sets that CANNOT share a Python environment -- confirmed
+# this session, not a guess: this checkpoint's trust_remote_code files need
+# transformers==4.41.2 (newer releases removed transformers.onnx and changed
+# tokenizer internals they rely on). That is exactly why Dockerfile.vllm is
+# a SEPARATE image rather than this one with vllm also installed -- vLLM
+# needs a transformers new enough for Gemma 4, confirmed incompatible with
+# this pin in the same environment.
+COPY requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages \
+        -r /tmp/requirements.txt \
+        onnxruntime-gpu \
+        "transformers==4.41.2" \
+        indictranstoolkit \
+        sentencepiece
+
+WORKDIR /app
+COPY indic_translate_stream/ /app/indic_translate_stream/
+COPY docker/entrypoint-model.sh /app/docker-entrypoint.sh
+
+RUN if ! id -u 1000 >/dev/null 2>&1; then \
+        useradd --uid 1000 --create-home --shell /bin/bash nmt; \
+    fi \
+    && mkdir -p /app/logs /models \
+    && chown -R 1000:1000 /app /models \
+    && chmod +x /app/docker-entrypoint.sh
+
+ENV MODEL_KIND=onnx \
+    MODEL_PORT=8092 \
+    TRANSLATE_SERVICE_PORT=8100 \
+    TRANSLATE_SERVICE_HOST=0.0.0.0 \
+    TRANSLATE_ONNX_DEVICE=cuda \
+    PYTHONUNBUFFERED=1
+
+USER 1000:1000
+WORKDIR /app
+
+EXPOSE 8100
+# The model server's own port is deliberately not EXPOSEd -- internal only.
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${TRANSLATE_SERVICE_PORT}/health" || exit 1
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
