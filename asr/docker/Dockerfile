@@ -107,9 +107,8 @@ FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runt
 # itself) and a different libc/libstdc++ underneath it risks an ABI mismatch
 # that only shows up at dlopen() time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-pip curl ca-certificates \
+        python3 python3-pip curl ca-certificates libsentencepiece-dev libgomp1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
-
 # The orchestrator's own dependencies -- fastapi/uvicorn/websockets/
 # python-multipart. No torch, no NeMo Python stack: the GPU work happens
 # inside libnemo_speech_asr_c.so, reached through ctypes
@@ -124,9 +123,7 @@ RUN mkdir -p /app/lib /app/orchestrator
 # CLI binary (RC6, launched as `nemo-speech serve` by docker/entrypoint.sh)
 # -- not the rest of the build tree (headers, object files, the other CLI
 # subcommands this image never uses).
-COPY --from=builder /build/nemo-speech/build/cuda-server/bin/libnemo_speech_asr_c.so /app/lib/libnemo_speech_asr_c.so
-COPY --from=builder /build/nemo-speech/build/cuda-server/bin/nemo-speech /app/lib/nemo-speech
-
+COPY --from=builder /build/nemo-speech/build/cuda-server/bin/ /app/lib/
 # Only what orchestrator/app.py actually imports, transitively (checked, not
 # guessed): app -> audio, config, live_session, pipeline; pipeline ->
 # nemo_sdk, audio, rc6_client; live_session -> engines, rc6_client. Not

@@ -46,7 +46,7 @@ services:
       NEMOTRON_RC3_MODEL_PATH: ${NEMOTRON_RC3_MODEL_PATH:?set NEMOTRON_RC3_MODEL_PATH to the in-container GGUF path, e.g. /models/from-spark-finetune_hi/new-2-q8_0.gguf}
 
     ports:
-      - "${NEMOTRON_SERVER_PORT:-8090}:8090"
+      - "${NEMOTRON_SERVER_PORT:-9413}:8090"
       # :8082 (RC6) is NOT published -- loopback-only inside the container,
       # same as it is on bare metal.
 
