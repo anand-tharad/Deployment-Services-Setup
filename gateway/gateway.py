@@ -149,8 +149,17 @@ class PublicSession:
         self.active_utterance_id = None
         return current
 
-    def result(self, utterance_id: int, text: str, translation: str, is_final: bool) -> dict[str, Any]:
-        return {
+    def result(
+        self,
+        utterance_id: int,
+        text: str,
+        translation: str,
+        is_final: bool,
+        *,
+        raw_text: str | None = None,
+        raw_translation: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
             "assessment_id": self.assessment_id,
             "session_id": self.session_id,
             "utterance_id": utterance_id,
@@ -158,6 +167,15 @@ class PublicSession:
             "translation": translation,
             "is_final": is_final,
         }
+        # Only ever passed for a final result -- raw_text/raw_translation are
+        # the pre-ITN/pre-postprocessing values, and partials never go through
+        # either step. Omitted rather than duplicated so a partial's shape
+        # stays exactly what it was before this field existed.
+        if raw_text is not None:
+            body["raw_text"] = raw_text
+        if raw_translation is not None:
+            body["raw_translation"] = raw_translation
+        return body
 
 
 def _start_session(payload: dict[str, Any]) -> PublicSession:
@@ -187,9 +205,17 @@ async def _send_error(socket: WebSocket, session: PublicSession | None, message:
     await socket.send_json(body)
 
 
-async def _translate_once(text: str, session: PublicSession) -> str:
+async def _translate_once(text: str, session: PublicSession) -> tuple[str, str, str, str]:
+    """Returns (display_text, translation, raw_text, raw_translation).
+
+    /v1/translate now runs ITN before translating and a post-translation
+    cleanup after, returning both the processed and raw values. The
+    fallbacks below keep this working against an nmt/ container that
+    hasn't been rebuilt with that change yet -- it would simply never carry
+    "text"/"raw_text"/"raw_translation", a response this already ignored.
+    """
     if not text.strip():
-        return ""
+        return "", "", "", ""
     body = {"text": text, "target_language": SETTINGS.target_language}
     async with httpx.AsyncClient(timeout=180.0) as client:
         response = await client.post(SETTINGS.translate_http_url, json=body)
@@ -198,7 +224,13 @@ async def _translate_once(text: str, session: PublicSession) -> str:
     translation = payload.get("translation")
     if not isinstance(translation, str):
         raise RuntimeError("translation service returned no translation")
-    return translation
+    display_text = payload.get("text")
+    if not isinstance(display_text, str):
+        display_text = text
+    raw_translation = payload.get("raw_translation")
+    if not isinstance(raw_translation, str):
+        raw_translation = translation
+    return display_text, translation, text, raw_translation
 
 
 async def _nemotron_batch(spool: PcmSpool, session: PublicSession) -> str:
@@ -286,8 +318,11 @@ async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) 
             text = await _bodhan_batch(spool, public)
         else:
             text = await _hi_batch(spool, public)
-        translation = await _translate_once(text, public)
-        await socket.send_json(public.result(utterance_id, text, translation, True))
+        display_text, translation, raw_text, raw_translation = await _translate_once(text, public)
+        await socket.send_json(public.result(
+            utterance_id, display_text, translation, True,
+            raw_text=raw_text, raw_translation=raw_translation,
+        ))
         _event_log(
             "batch_complete",
             assessment_id=public.assessment_id,
@@ -295,7 +330,7 @@ async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) 
             utterance_id=utterance_id,
             asr_type=public.asr_type,
             language=public.language,
-            text=text,
+            text=display_text,
             translation=translation,
             elapsed_s=round(time.monotonic() - started, 3),
         )
@@ -411,9 +446,17 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                                 False,
                             ))
                         elif kind == "translation_final":
-                            text = source_text.get(utterance_id, str(event.get("source_text") or ""))
+                            # The event's own source_text is authoritative now
+                            # (ITN'd server-side) -- prefer it over our own raw
+                            # ASR cache, reversed from before this mattered.
+                            text = str(event.get("source_text") or source_text.get(utterance_id, ""))
                             translation = str(event.get("translation") or "")
-                            await socket.send_json(public.result(utterance_id, text, translation, True))
+                            raw_text = str(event.get("raw_text") or source_text.get(utterance_id, ""))
+                            raw_translation = str(event.get("raw_translation") or "")
+                            await socket.send_json(public.result(
+                                utterance_id, text, translation, True,
+                                raw_text=raw_text, raw_translation=raw_translation,
+                            ))
                             _event_log(
                                 "stream_final",
                                 assessment_id=public.assessment_id,

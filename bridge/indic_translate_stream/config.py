@@ -266,6 +266,29 @@ class LanguageConfig:
     source: str = "hin_Deva"
 
 
+# ----------------------------------------------------------- postprocess ----
+
+
+@dataclass
+class PostprocessConfig:
+    """Two optional external services around the final translation.
+
+    Disabled by default, same convention as every other optional external
+    dependency in this stack (e.g. gateway.py's bodhan_enabled/hi_enabled) --
+    only turn this on where the two services are actually deployed.
+    """
+
+    enabled: bool = False
+    # Hindi ITN + punctuation, applied to the final ASR transcript before it
+    # is translated. POST {"text": ...} -> {"final_text": ...}.
+    itn_url: str = "http://127.0.0.1:5012/process"
+    # Paraphrase/toxicity/overrides/normalization, applied to the backend's
+    # raw translation after it comes back.
+    # POST {"english": ..., "hindi": ...} -> {"output": ...}.
+    post_translate_url: str = "http://127.0.0.1:5013/postprocess"
+    timeout_s: float = 5.0
+
+
 # --------------------------------------------------------------- service ----
 
 
@@ -360,6 +383,7 @@ class Config:
     partial: PartialConfig = field(default_factory=PartialConfig)
     final: FinalConfig = field(default_factory=FinalConfig)
     language: LanguageConfig = field(default_factory=LanguageConfig)
+    postprocess: PostprocessConfig = field(default_factory=PostprocessConfig)
     service: ServiceConfig = field(default_factory=ServiceConfig)
     orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
 
@@ -380,6 +404,7 @@ class Config:
             partial=_from_env(PartialConfig, "PARTIAL"),
             final=_from_env(FinalConfig, "FINAL"),
             language=_from_env(LanguageConfig, "LANGUAGE"),
+            postprocess=_from_env(PostprocessConfig, "POSTPROCESS"),
             service=_from_env(ServiceConfig, "SERVICE"),
             orchestrator=_from_env(OrchestratorConfig, "ORCHESTRATOR"),
         )

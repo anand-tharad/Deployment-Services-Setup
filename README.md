@@ -127,6 +127,26 @@ ever reads the one belonging to whichever `--profile` you actually start:
     SERVICE_PORT=9414
     EOF
 
+**Postprocessing (ITN/punctuation + post-translation cleanup), optional --
+off by default.** Two services the container reaches on the HOST (not
+containerized, not part of this repo), via `host.docker.internal` the same
+way `bridge/`/`gateway/` already reach `asr/`/`nmt/`. Only add these to
+`.env` once both services are actually running on the box:
+
+```bash
+cat >> .env <<'EOF'
+POSTPROCESS_ENABLED=true
+POSTPROCESS_ITN_URL=http://host.docker.internal:5012/process
+POSTPROCESS_POST_TRANSLATE_URL=http://host.docker.internal:5013/postprocess
+EOF
+```
+
+With this on, `translation_final` events and `/v1/translate` responses gain
+`raw_text`/`raw_translation` fields alongside the now-postprocessed
+`text`/`translation` -- see `nmt/indic_translate_stream/postprocess.py`. If
+either service is down or times out, the pipeline falls back to the
+unprocessed values rather than failing the utterance.
+
 ### 3. `bridge/` (optional -- standalone/dev testing only)
 
 ```bash

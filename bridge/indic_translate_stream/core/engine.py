@@ -50,6 +50,7 @@ from typing import Awaitable, Callable, Optional
 
 from ..backend.base import BackendError, TranslationBackend
 from ..config import Config
+from .. import postprocess
 from . import events as ev
 from . import scheduler
 from . import tokens as tk
@@ -547,8 +548,15 @@ class TranslationEngine:
             utterance.final_translation = ""
             utterance.status.translation_completed = True
             utterance.metrics.final_translation_at = time.monotonic()
-            await self._publish_final(utterance, "", "", displayed, empty_source=True)
+            await self._publish_final(
+                utterance, "", "", displayed, raw_text="", raw_translation="", empty_source=True
+            )
             return
+
+        # ITN + punctuation, once up front -- not worth repeating per retry,
+        # and the translation itself should run on the cleaned-up text, not
+        # the raw ASR output (spoken-form numbers, missing punctuation).
+        display_source = await postprocess.apply_itn(source, self.config.postprocess)
 
         attempts = self.config.final.retries + 1
         last_error: Optional[Exception] = None
@@ -556,7 +564,7 @@ class TranslationEngine:
             request_id = f"{self.state.session_id}:{utterance.utterance_id}:final{attempt}"
             try:
                 result = await self.backend.translate(
-                    source,
+                    display_source,
                     target_language=self.config.language.target,
                     max_new_tokens=self.config.backend.final_max_new_tokens,
                     timeout_s=self.config.backend.final_timeout_s,
@@ -578,14 +586,19 @@ class TranslationEngine:
                     await asyncio.sleep(self.config.final.retry_backoff_s)
                 continue
 
-            utterance.final_translation = result.text
+            final_translation = await postprocess.apply_post_translation(
+                result.text, display_source, self.config.postprocess
+            )
+            utterance.final_translation = final_translation
             utterance.status.translation_completed = True
             utterance.metrics.final_translation_at = time.monotonic()
             await self._publish_final(
                 utterance,
-                result.text,
-                source,
+                final_translation,
+                display_source,
                 displayed,
+                raw_text=source,
+                raw_translation=result.text,
                 ttft_s=result.ttft_s,
             )
             return
@@ -605,6 +618,8 @@ class TranslationEngine:
         source: str,
         displayed: str,
         *,
+        raw_text: str,
+        raw_translation: str,
         empty_source: bool = False,
         ttft_s: Optional[float] = None,
     ) -> None:
@@ -631,6 +646,8 @@ class TranslationEngine:
         fields = {
             "source_text": source,
             "translation": translation,
+            "raw_text": raw_text,
+            "raw_translation": raw_translation,
             "is_final": True,
             "replaces_displayed_text": True,
             "previous_displayed_text": displayed,

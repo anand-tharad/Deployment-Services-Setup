@@ -19,6 +19,14 @@
 #   ONNX_TOKENIZER_DIR=/path/to/checkpoint_hindi_fp16_v20
 # or, for the vllm profile:
 #   VLLM_MODEL_PATH=/path/to/bodhan-ai-translate
+#
+# Postprocessing (ITN/punctuation + post-translation cleanup) is off by
+# default -- POSTPROCESS_ENABLED=true in .env turns it on. Both services are
+# assumed to run as bare processes on the HOST (not containerized, not
+# requested), reached the same way bridge/gateway already reach asr/nmt:
+# host.docker.internal. Soft defaults throughout (`:-`, not `:?`) because
+# compose interpolates every service's variables even when --profile
+# excludes it -- a required var here would break `up` for the OTHER profile.
 services:
   nmt-onnx:
     profiles: ["onnx"]
@@ -37,9 +45,16 @@ services:
               count: 1
               capabilities: [gpu]
 
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
     environment:
       TRANSLATE_ONNX_MODEL_DIR: /models/onnx
       TRANSLATE_ONNX_TOKENIZER_DIR: /models/tokenizer
+      TRANSLATE_POSTPROCESS_ENABLED: ${POSTPROCESS_ENABLED:-false}
+      TRANSLATE_POSTPROCESS_ITN_URL: ${POSTPROCESS_ITN_URL:-http://host.docker.internal:5012/process}
+      TRANSLATE_POSTPROCESS_POST_TRANSLATE_URL: ${POSTPROCESS_POST_TRANSLATE_URL:-http://host.docker.internal:5013/postprocess}
+      TRANSLATE_POSTPROCESS_TIMEOUT_S: ${POSTPROCESS_TIMEOUT_S:-5.0}
 
     ports:
       - "${SERVICE_PORT:-9414}:8100"
@@ -73,12 +88,19 @@ services:
               count: 1
               capabilities: [gpu]
 
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
     environment:
       TRANSLATE_MODEL_PATH: /models/vllm
       # This box shares its GPU with other work, so vLLM's own 0.90 default
       # (baked into Dockerfile.vllm for a dedicated box) is too high here --
       # override per deployment rather than editing the image.
       GPU_MEMORY_UTILIZATION: ${VLLM_GPU_MEMORY_UTILIZATION:-0.22}
+      TRANSLATE_POSTPROCESS_ENABLED: ${POSTPROCESS_ENABLED:-false}
+      TRANSLATE_POSTPROCESS_ITN_URL: ${POSTPROCESS_ITN_URL:-http://host.docker.internal:5012/process}
+      TRANSLATE_POSTPROCESS_POST_TRANSLATE_URL: ${POSTPROCESS_POST_TRANSLATE_URL:-http://host.docker.internal:5013/postprocess}
+      TRANSLATE_POSTPROCESS_TIMEOUT_S: ${POSTPROCESS_TIMEOUT_S:-5.0}
 
     ports:
       - "${SERVICE_PORT:-9414}:8100"

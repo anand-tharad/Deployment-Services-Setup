@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover - deployment-only path
     sys.exit("pip install -r requirements.txt")
 
 from .. import backend as backend_factory
+from .. import postprocess
 from ..backend.base import BackendError
 from ..config import Config
 from ..core import events as ev
@@ -84,9 +85,10 @@ async def translate_once(body: dict) -> JSONResponse:
     if not text:
         return JSONResponse({"error": "text is required"}, status_code=400)
     config = _config()
+    display_text = await postprocess.apply_itn(text, config.postprocess)
     try:
         result = await _backend().translate(
-            text,
+            display_text,
             target_language=body.get("target_language") or config.language.target,
             # final_max_new_tokens, not max_new_tokens: this endpoint
             # translates a whole text, where the preview window's 512-token
@@ -100,9 +102,15 @@ async def translate_once(body: dict) -> JSONResponse:
         )
     except BackendError as error:
         return JSONResponse({"error": str(error)}, status_code=502)
+    final_translation = await postprocess.apply_post_translation(
+        result.text, display_text, config.postprocess
+    )
     return JSONResponse(
         {
-            "translation": result.text,
+            "text": display_text,
+            "translation": final_translation,
+            "raw_text": text,
+            "raw_translation": result.text,
             "elapsed_s": round(result.elapsed_s, 4),
             "ttft_s": round(result.ttft_s, 4) if result.ttft_s is not None else None,
             "prompt_tokens": result.prompt_tokens,

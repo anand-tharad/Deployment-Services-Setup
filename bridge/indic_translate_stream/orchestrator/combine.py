@@ -51,6 +51,11 @@ class _Utterance:
     translation_latency_s: Optional[float] = None
     replaced_live_text: bool = False
     error: Optional[str] = None
+    #: The unprocessed ASR text and unprocessed backend translation, kept
+    #: alongside the (possibly ITN'd/post-processed) values above -- set only
+    #: once the committed translation event arrives, same as translation_final.
+    raw_transcript: str = ""
+    raw_translation_text: str = ""
     #: Set while live translation has stopped for this utterance. The
     #: transcript keeps moving, so without this the client sees an English
     #: line frozen against a growing Hindi one and no reason why.
@@ -152,6 +157,8 @@ class Combiner:
             utterance.translation_final = str(event.get("translation") or "")
             utterance.translation_latency_s = event.get("latency_s")
             utterance.replaced_live_text = bool(event.get("differs_from_displayed"))
+            utterance.raw_transcript = str(event.get("raw_text") or "")
+            utterance.raw_translation_text = str(event.get("raw_translation") or "")
             if not utterance.transcript_final and event.get("source_text"):
                 # The translation service saw the final transcript before the
                 # relay did. Trust it: it is the same text.
@@ -242,6 +249,7 @@ class Combiner:
             "text": utterance.transcript,
             "is_final": True,
         }
+        event["transcript"]["raw_text"] = utterance.raw_transcript or utterance.transcript
         if utterance.error is not None and utterance.translation_final is None:
             event["translation"] = None
             event["error"] = utterance.error
@@ -250,6 +258,7 @@ class Combiner:
             "text": utterance.translation_final or "",
             "is_final": True,
             "replaced_live_text": utterance.replaced_live_text,
+            "raw_translation": utterance.raw_translation_text or "",
         }
         if utterance.translation_latency_s is not None:
             event["translation"]["latency_s"] = utterance.translation_latency_s
