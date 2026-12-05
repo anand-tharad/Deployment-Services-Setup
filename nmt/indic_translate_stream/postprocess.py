@@ -36,6 +36,8 @@ async def apply_itn(text: str, config: PostprocessConfig) -> str:
         final_text = response.json().get("final_text")
         if not isinstance(final_text, str):
             raise ValueError("response had no final_text field")
+        if final_text != text:
+            log.info("ITN/punctuation changed the text: %r -> %r", text, final_text)
         return final_text
     except Exception:
         log.warning("ITN/punctuation service failed, using raw text", exc_info=True)
@@ -62,6 +64,8 @@ async def apply_post_translation(english: str, hindi: str, config: PostprocessCo
         output = response.json().get("output")
         if not isinstance(output, str):
             raise ValueError("response had no output field")
+        if output != english:
+            log.info("post-translation cleanup changed the text: %r -> %r", english, output)
         return output
     except Exception:
         log.warning("post-translation service failed, using raw translation", exc_info=True)

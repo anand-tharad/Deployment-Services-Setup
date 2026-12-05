@@ -369,6 +369,15 @@ class TranslationEngine:
         preview = utterance.preview
         utterance.metrics.partial_responses += 1
 
+        log.debug(
+            "partial translate (session %s utterance %s revision %s): %r -> %r",
+            self.state.session_id,
+            utterance.utterance_id,
+            revision,
+            window.text,
+            hypothesis,
+        )
+
         if revision <= provisional.applied_revision:
             # Invariant 1. An older answer that overtook a newer one.
             utterance.metrics.partial_discarded_stale += 1
@@ -421,6 +430,7 @@ class TranslationEngine:
                 preview.windows_sealed,
             )
         else:
+            previous_stable = preview.agreement.stable
             update = preview.agreement.update(hypothesis)
             stable = preview.stable_text(update.stable)
             pending, resynced = update.pending, update.resynced
@@ -428,10 +438,23 @@ class TranslationEngine:
                 # The model abandoned a prefix we had marked stable. The line
                 # is rewritten rather than appended; the client is told so.
                 log.info(
-                    "stable prefix resynced (session %s utterance %s revision %s)",
+                    "stable prefix resynced (session %s utterance %s revision %s): "
+                    "%r -> %r",
                     self.state.session_id,
                     utterance.utterance_id,
                     revision,
+                    previous_stable,
+                    update.stable,
+                )
+            elif update.newly_stable:
+                log.debug(
+                    "stable prefix extended (session %s utterance %s revision %s): "
+                    "+%r (now %r)",
+                    self.state.session_id,
+                    utterance.utterance_id,
+                    revision,
+                    update.newly_stable,
+                    update.stable,
                 )
             if not update.changed:
                 return
@@ -586,6 +609,13 @@ class TranslationEngine:
                     await asyncio.sleep(self.config.final.retry_backoff_s)
                 continue
 
+            log.info(
+                "final translate (session %s utterance %s): %r -> %r",
+                self.state.session_id,
+                utterance.utterance_id,
+                display_source,
+                result.text,
+            )
             final_translation = await postprocess.apply_post_translation(
                 result.text, display_source, self.config.postprocess
             )
