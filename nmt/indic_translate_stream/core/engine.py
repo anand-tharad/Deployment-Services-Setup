@@ -576,10 +576,8 @@ class TranslationEngine:
             )
             return
 
-        # ITN + punctuation, once up front -- not worth repeating per retry,
-        # and the translation itself should run on the cleaned-up text, not
-        # the raw ASR output (spoken-form numbers, missing punctuation).
-        display_source = await postprocess.apply_itn(source, self.config.postprocess)
+        # ASR owns source ITN and punctuation.
+        display_source = source
 
         attempts = self.config.final.retries + 1
         last_error: Optional[Exception] = None
@@ -610,11 +608,10 @@ class TranslationEngine:
                 continue
 
             log.info(
-                "final translate (session %s utterance %s): %r -> %r",
+                "final translate (session %s utterance %s): elapsed_s=%.4f",
                 self.state.session_id,
                 utterance.utterance_id,
-                display_source,
-                result.text,
+                result.elapsed_s,
             )
             final_translation = await postprocess.apply_post_translation(
                 result.text, display_source, self.config.postprocess

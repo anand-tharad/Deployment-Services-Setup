@@ -13,6 +13,10 @@
 # either exits, the container exits. A container that keeps running with RC6
 # dead serves an orchestrator whose fallback silently never works -- far
 # harder to notice than a container that stops.
+#
+# Docker runs this script inside the ASR image. From the deployment root:
+#   python3 deploy.py
+#   python3 tests/test_asr.py --config config.yaml --wav sample.wav
 set -euo pipefail
 
 ORCH_PORT="${NEMOTRON_SERVER_PORT:-8090}"
@@ -54,14 +58,24 @@ shutdown() {
 }
 trap 'shutdown 0' TERM INT
 
+itn_args=()
+if [[ -n "${NEMOTRON_ITN_MODEL_DIR:-}" ]]; then
+    if [[ ! -d "${NEMOTRON_ITN_MODEL_DIR}" ]]; then
+        log "FATAL: ITN grammar directory does not exist: ${NEMOTRON_ITN_MODEL_DIR}"
+        exit 1
+    fi
+    itn_args+=( "--asr.postproc.itn_model_dir=${NEMOTRON_ITN_MODEL_DIR}" )
+fi
+
 log "starting RC6 on ${RC6_PORT} (right_context=6, model=${NEMOTRON_RC3_MODEL_PATH})"
-"${NEMO_SPEECH_CLI}" serve \
+NEMO_SPEECH_ITN_LOG_SOURCE=rc6 "${NEMO_SPEECH_CLI}" serve \
     --asr.model.path="${NEMOTRON_RC3_MODEL_PATH}" \
     --asr.backend.gpu=0 \
     --asr.batching.enabled=true \
     --asr.decoder.blank_penalty=0.0 \
     --asr.endpointing.enable=false \
     --asr.streaming.rnnt_right_context=6 \
+    "${itn_args[@]}" \
     --http.host=127.0.0.1 \
     --http.port="${RC6_PORT}" &
 pids+=($!)
@@ -90,7 +104,7 @@ export NEMOTRON_RC6_URL="${NEMOTRON_RC6_URL:-ws://127.0.0.1:${RC6_PORT}/v1/audio
 
 log "starting orchestrator on ${ORCH_PORT} (language ${NEMOTRON_SERVER_LANGUAGE:-hi-IN})"
 cd /app/orchestrator
-python3 app.py &
+NEMO_SPEECH_ITN_LOG_SOURCE=rc3 python3 app.py &
 pids+=($!)
 
 log "waiting for the orchestrator to answer /ready"

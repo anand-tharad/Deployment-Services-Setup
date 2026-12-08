@@ -69,6 +69,7 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 
 WORKDIR /app
 COPY indic_translate_stream/ /app/indic_translate_stream/
+COPY --from=observability asr_observability.py /app/asr_observability.py
 COPY docker/entrypoint-model.sh /app/docker-entrypoint.sh
 
 RUN if ! id -u 1000 >/dev/null 2>&1; then \

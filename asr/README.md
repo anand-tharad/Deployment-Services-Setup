@@ -1,0 +1,67 @@
+# Nemotron ASR
+
+ASR accepts PCM16 over `/v1/realtime` and audio uploads over `POST /transcribe`.
+RC3 runs in the Python orchestrator through the NeMo-Speech.cpp C ABI. RC6
+runs as a separate native process inside the same container. The orchestrator
+tries the configured primary and may retry an empty result. Both engines use
+the same fine-tuned GGUF.
+
+Hindi ITN and Hindi-Punk apply to finals. The WebSocket final has
+`text_no_itn` (before ITN, after any profanity masking), `text_itn` (native
+final before Hindi-Punk), and `text` (the client-facing final). Partial events
+remain decoder hypotheses. See [ITN](ITN.md) and [Hindi-Punk](PUNCTUATION.md)
+for standalone checks.
+
+## Defaults
+
+| Setting | Default |
+| --- | --- |
+| Published port and native ports | Host `9413` → orchestrator `8090`; RC6 is container-local on `8082` |
+| Language and audio | `hi-IN`; WebSocket PCM16, with `16000` Hz mono as the session default |
+| Primary and retries | `rc6` primary; streaming for both engines; fallback preference `rc3_bp1` |
+| RNNT right context and penalty | RC3 `3`, RC6 `6`; first-pass blank penalty `0.0`, RC3 retry `1.5` |
+| Client-controlled boundaries | `commit` finishes a turn; `close` flushes the tail; server endpointing defaults off |
+| Model | Required GGUF. The master YAML uses placeholder `/srv/nemotron/models/nemotron-hi.gguf` |
+| Native build | CUDA `13.0.0`; GPU architecture detected by the launcher; NeMo-Speech.cpp ref `feat/per-request-blank-penalty` |
+| ITN, Hindi-Punk and transcript payload logs | Off in the master YAML |
+| Upload limit | `200` MiB |
+
+## Run and test
+
+From the deployment checkout root:
+
+```bash
+python3 deploy.py --check
+python3 deploy.py
+curl -fsS http://127.0.0.1:9413/ready
+python3 tests/test_asr.py --config config.yaml --wav sample.wav --mode all --primary both --require-primary
+```
+
+Use `--verbose` to inspect the partial, endpoint, final, and end events. To
+isolate one engine, use `--primary rc3` or `--primary rc6` and choose
+`--mode stream` or `--mode batch`. With a known recording, assert the
+three stages using `--expect-no-itn`, `--expect-itn`, and `--expect-text`.
+
+For manual ASR-only deployment, generate `asr/docker/.env` from the
+master YAML and start ASR from the checkout root:
+
+```bash
+python3 generate_env.py
+docker compose --env-file asr/docker/.env -f asr/docker/docker-compose.yml up -d --build --wait
+```
+
+If generation leaves `CUDA_ARCH` empty, run `bash asr/docker/build.sh`
+on the GPU host before starting ASR.
+
+## Changes that affect other settings
+
+| Change one setting | Also update or verify |
+| --- | --- |
+| `asr.port` in the master YAML | The launcher regenerates gateway and bridge ASR URLs. Update external clients, firewall rules, and monitoring. For manual Compose, change `NEMOTRON_SERVER_PORT` and the gateway `NEMOTRON_WS_URL` and bridge `ASR_URL` overrides. |
+| Internal orchestrator or RC6 port | Keep Dockerfile environment, container port mapping or RC6 loopback URL, entrypoint readiness probes, and Compose health check aligned. Changing the published host port alone leaves these internal ports intact. |
+| `asr.model_dir` or `asr.model` | The launcher resolves the host file under the mount and passes the same GGUF to RC3 and RC6. For manual Compose, update `MODEL_DIR` and `NEMOTRON_RC3_MODEL_PATH` together. |
+| `asr.language` | Direct ASR uses it by default. Gateway clients send `lang` and bridge clients can send `session.language`. Check those values, the grammar directory's language, and the translation model's source-language capability. |
+| `asr.nemo_speech_repo` / `asr.nemo_speech_ref`, CUDA, or punctuation build flag | Rebuild the ASR image. Publish the native source ref before building. The C++ build and Python ctypes binding must expose compatible APIs. |
+| Hindi ITN rules or exported FARs | Export the matching set of FARs and restart ASR so the native runtime reloads them. See [ITN](ITN.md). |
+| Hindi-Punk FP16 model or tokenizer | Deploy matching artifacts, update the paths in config, and recreate ASR to load them. See [Hindi-Punk](PUNCTUATION.md). |
+| Observability settings | The master YAML applies the payload flag across services. See [trace settings](../common/README.md). |

@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
-from rc6_client import Rc6LiveStream, Rc6Unavailable
+from rc6_client import Rc6LiveStream, Rc6Unavailable, join_pre_itn
 
 STREAM = "stream"
 BATCH = "batch"
@@ -44,6 +44,7 @@ class TurnResult:
     # in another process.
     prepared: object = None
     reused_encoding: bool = False
+    text_no_itn: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -104,12 +105,15 @@ class Rc3Turn:
                     self.recognizer.transcribe_capturing, samples, self.sample_rate,
                     self.options, 160, self.capture)
                 result.text = " ".join(f.text for f in finals if f.text).strip()
+                result.text_no_itn = join_pre_itn([f.text_no_itn for f in finals if f.text])
                 result.prepared = prepared
             else:
                 finals = await self._run(self._stream.finish)
                 held = getattr(self, "_pending_finals", []) + list(finals)
                 result.text = " ".join(
                     (h.text or "").strip() for h, _ in held if (h.text or "").strip())
+                result.text_no_itn = join_pre_itn(
+                    [h.text_no_itn for h, _ in held if (h.text or "").strip()])
                 # Keep the last turn's encoding; earlier ones belong to finals
                 # already emitted.
                 for _, prepared in held:
@@ -151,7 +155,8 @@ class Rc6Turn:
     """
 
     def __init__(self, client, url: str, mode: str, sample_rate: int,
-                 language: str, frame_ms: int = 160, timeout_s: float = 30.0) -> None:
+                 language: str, frame_ms: int = 160, timeout_s: float = 30.0,
+                 request_id: str = "") -> None:
         self.client = client
         self.url = url
         self.mode = mode
@@ -159,6 +164,7 @@ class Rc6Turn:
         self.language = language
         self.frame_ms = frame_ms
         self.timeout_s = timeout_s
+        self.request_id = request_id
         self._live = None
         self._buffer = bytearray()
         self._partial = ""
@@ -166,7 +172,7 @@ class Rc6Turn:
     async def open(self) -> None:
         if self.mode == STREAM:
             self._live = Rc6LiveStream(
-                self.url, self.sample_rate, self.language, self.frame_ms)
+                self.url, self.sample_rate, self.language, self.frame_ms, request_id=self.request_id)
             await self._live.open()
 
     async def push(self, pcm16: bytes) -> Optional[str]:
@@ -186,12 +192,15 @@ class Rc6Turn:
         try:
             if self.mode == BATCH:
                 remote = await self.client.transcribe(
-                    bytes(self._buffer), self.sample_rate, self.language)
+                    bytes(self._buffer), self.sample_rate, self.language, request_id=self.request_id)
                 result.text = remote.text
+                result.text_no_itn = remote.text_no_itn
             else:
                 events = await self._live.commit(timeout=self.timeout_s)
                 result.text = " ".join(
                     e.text for e in events if e.is_final and e.text).strip()
+                result.text_no_itn = join_pre_itn(
+                    [e.text_no_itn for e in events if e.is_final and e.text])
         except Rc6Unavailable as error:
             result.error = str(error)
         except Exception as error:

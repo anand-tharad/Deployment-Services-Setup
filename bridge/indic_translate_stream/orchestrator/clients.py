@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+from asr_observability import connect_traced, observe
 from typing import Any, AsyncIterator, Optional
 
 try:
@@ -57,7 +58,7 @@ class AsrConnection:
 
     async def open(self) -> None:
         try:
-            self._socket = await ws_connect(self.url, open_timeout=self._open_timeout_s)
+            self._socket = await connect_traced(ws_connect, self.url, open_timeout=self._open_timeout_s)
             await self._socket.send(
                 json.dumps({"type": "session.update", "session": self._session})
             )
@@ -86,9 +87,10 @@ class AsrConnection:
             try:
                 payload = json.loads(message)
             except json.JSONDecodeError:
-                log.warning("undecodable ASR message: %.200s", message)
+                log.warning("undecodable ASR message")
                 continue
             if isinstance(payload, dict):
+                observe("upstream.websocket.receive", upstream="asr", payload=payload)
                 yield payload
 
     async def aclose(self) -> None:
@@ -119,7 +121,7 @@ class TranslationConnection:
 
     async def open(self) -> None:
         try:
-            self._socket = await ws_connect(self.url, open_timeout=self._open_timeout_s)
+            self._socket = await connect_traced(ws_connect, self.url, open_timeout=self._open_timeout_s)
             await self._socket.send(
                 json.dumps({"type": "session.update", "session": self._session})
             )
@@ -142,9 +144,10 @@ class TranslationConnection:
             try:
                 payload = json.loads(message)
             except json.JSONDecodeError:
-                log.warning("undecodable translation message: %.200s", message)
+                log.warning("undecodable translation message")
                 continue
             if isinstance(payload, dict):
+                observe("upstream.websocket.receive", upstream="translation", payload=payload)
                 yield payload
 
     async def aclose(self) -> None:

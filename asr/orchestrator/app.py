@@ -8,11 +8,21 @@ callers do not need updating:
     {"status": "success", "transcription": "..."}
     {"status": "error",   "error": "..."}
 
-Everything new is additive and opt-in via ?diagnostics=1.
+HTTP callers can request per-attempt diagnostics with ?diagnostics=1.
+WebSocket callers receive streaming events at /v1/realtime.
 
-Run:
-  export NEMO_SPEECH_ASR_LIB=<checkout>/build/cuda-asr/bin/libnemo_speech_asr_c.so
-  python3 app.py --model /path/to/model.gguf --language hi-IN
+Run from the deployment root with Docker:
+
+    python3 deploy.py --check
+    python3 deploy.py
+    python3 tests/test_asr.py --config config.yaml --wav sample.wav --mode all
+
+To run the Python orchestrator directly, build the native ASR library and
+start the RC6 server separately, then run from asr/orchestrator:
+
+    export NEMO_SPEECH_ASR_LIB=/path/to/libnemo_speech_asr_c.so
+    export NEMOTRON_RC6_URL=ws://127.0.0.1:8082/v1/audio/transcriptions/realtime
+    python3 app.py --model /path/to/model.gguf --language hi-IN --port 8090
 """
 
 from __future__ import annotations
@@ -20,9 +30,12 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 try:
     import uvicorn
@@ -33,12 +46,13 @@ except ImportError:
 
 import audio as audio_mod
 from config import Config
+from hindi_punctuation import HindiPunctuation
 from live_session import LiveConfig, LiveSession
 from pipeline import Pipeline
 
 log = logging.getLogger("orchestrator")
 
-_state = {"config": None, "pipeline": None, "started_at": 0.0}
+_state = {"config": None, "pipeline": None, "punctuation": None, "started_at": 0.0}
 
 
 def _configure_logging(level: str, json_logs: bool) -> None:
@@ -50,8 +64,12 @@ def _configure_logging(level: str, json_logs: bool) -> None:
                     "ts": round(record.created, 3),
                     "level": record.levelname,
                     "logger": record.name,
-                    "message": record.getMessage(),
                 }
+                observation = getattr(record, "observation", None)
+                if observation is None:
+                    payload["message"] = record.getMessage()
+                else:
+                    payload.update(observation)
                 if record.exc_info:
                     payload["exc"] = self.formatException(record.exc_info)
                 return json.dumps(payload, ensure_ascii=False)
@@ -70,16 +88,23 @@ def _configure_logging(level: str, json_logs: bool) -> None:
 async def lifespan(app: FastAPI):
     config = _state["config"]
     pipeline = Pipeline(config)
-    _state["pipeline"] = pipeline
-    _state["started_at"] = time.time()
-    # Build encoder graphs now so the first real request is not charged for it.
-    await pipeline.warmup()
-    log.info("orchestrator ready on %s:%d", config.server.host, config.server.port)
+    punctuation = None
     try:
+        punctuation = HindiPunctuation.from_environment()
+        await pipeline.warmup()
+        _state["pipeline"] = pipeline
+        _state["punctuation"] = punctuation
+        _state["started_at"] = time.time()
+        log.info("orchestrator ready on %s:%d (Hindi punctuation=%s)",
+                 config.server.host, config.server.port, punctuation is not None)
         yield
     finally:
         # Graceful shutdown: finish in-flight decodes, then release the model.
         log.info("shutting down; draining in-flight decodes")
+        _state["pipeline"] = None
+        _state["punctuation"] = None
+        if punctuation is not None:
+            punctuation.close()
         pipeline.close()
 
 
@@ -143,7 +168,9 @@ async def transcribe(
 
     log.info("request complete %s", json.dumps(outcome.diagnostics(), ensure_ascii=False))
 
-    body = {"status": "success", "transcription": outcome.text}
+    punctuation = _state["punctuation"]
+    text = await punctuation.apply(outcome.text, config.server.language) if punctuation else outcome.text
+    body = {"status": "success", "transcription": text}
     if diagnostics:
         body["diagnostics"] = outcome.diagnostics()
     return body
@@ -168,10 +195,55 @@ async def realtime(socket: WebSocket):
     """
     config = _state["config"]
     pipeline = _state["pipeline"]
-    await socket.accept()
+    upstream_id = socket.headers.get("x-request-id", "")
+    request_id = upstream_id if upstream_id.isascii() and 0 < len(upstream_id) <= 128 and all(
+        char.isalnum() or char in "._:-" for char in upstream_id
+    ) else uuid.uuid4().hex
+    received_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    if request_id == upstream_id:
+        with contextlib.suppress(ValueError):
+            upstream_time = datetime.fromisoformat(socket.headers.get("x-request-received-at", ""))
+            if upstream_time.tzinfo is not None:
+                received_at = upstream_time.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+    started_at = time.monotonic()
+    payload_logging = (
+        os.environ.get("TRACE_LOG_PAYLOADS") == "1" or os.environ.get("NEMOTRON_LOG_WS_PAYLOADS") == "1"
+    )
+    audio_bytes = audio_frames = 0
+    session = None
+    close_reason = "error"
+
+    def observe(kind: str, **fields) -> None:
+        record = {
+            "event": kind,
+            "service": "asr",
+            "request_id": request_id,
+            "request_received_at": received_at,
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "elapsed_ms": round((time.monotonic() - started_at) * 1000, 3),
+            **fields,
+        }
+        if session is not None:
+            record.setdefault("session_id", session.state.session_id)
+        log.info("%s", json.dumps(record, ensure_ascii=False), extra={"observation": record})
+
+    async def send(event: dict, **metrics) -> None:
+        event = {**event, "request_id": request_id}
+        await socket.send_json(event)
+        fields = {"type": event["type"], **metrics}
+        for key in ("session_id", "sequence", "utterance_id", "source", "retried"):
+            if key in event:
+                fields[key] = event[key]
+        if payload_logging:
+            fields["payload"] = event
+        observe("asr.websocket.send", **fields)
+
+    await socket.accept(headers=[(b"x-request-id", request_id.encode("ascii"))])
+    observe("asr.websocket.accept", path=socket.url.path)
     if pipeline is None:
-        await socket.send_json({"type": "error", "message": "model not loaded"})
+        await send({"type": "error", "message": "model not loaded"})
         await socket.close()
+        observe("asr.websocket.close", reason="model_not_loaded", audio_bytes=0, audio_frames=0)
         return
 
     live = LiveConfig(
@@ -186,21 +258,29 @@ async def realtime(socket: WebSocket):
     )
 
     async def emit(event: dict) -> None:
-        await socket.send_json(event)
+        punctuation = _state["punctuation"]
+        if punctuation is not None and event["type"] == "final_transcript":
+            begin = time.monotonic()
+            event["text"] = await punctuation.apply(event["text_itn"], live.language)
+            await send(event, punctuation_stage_ms=round((time.monotonic() - begin) * 1000, 3))
+        else:
+            await send(event)
 
-    session = None
     try:
         while True:
             message = await socket.receive()
             if message.get("type") == "websocket.disconnect":
+                close_reason = "client_disconnect"
                 break
 
             data = message.get("bytes")
             if data is not None:
+                audio_bytes += len(data)
+                audio_frames += 1
                 if session is None:
                     # Audio before any session.update: start with defaults
                     # rather than dropping the first frames on the floor.
-                    session = LiveSession(pipeline.recognizer, pipeline.rc6, live, emit)
+                    session = LiveSession(pipeline.recognizer, pipeline.rc6, live, emit, request_id=request_id)
                     await session.start()
                 await session.push(data)
                 continue
@@ -211,13 +291,24 @@ async def realtime(socket: WebSocket):
             try:
                 event = json.loads(text)
             except json.JSONDecodeError:
-                await socket.send_json({"type": "error", "message": "invalid JSON"})
+                observe("asr.websocket.invalid_json", message_bytes=len(text.encode("utf-8")))
+                await send({"type": "error", "message": "invalid JSON"})
+                continue
+            if not isinstance(event, dict):
+                observe("asr.websocket.invalid_event", payload_type=type(event).__name__)
+                await send({"type": "error", "message": "expected a JSON object"})
                 continue
 
             kind = event.get("type", "")
+            metadata = {"type": kind if kind in (
+                "session.update", "config", "commit", "input_audio_buffer.commit", "close", "session.close"
+            ) else "unsupported"}
+            if payload_logging:
+                metadata["payload"] = event
+            observe("asr.websocket.receive", **metadata)
             if kind in ("session.update", "config"):
                 if session is not None:
-                    await socket.send_json({
+                    await send({
                         "type": "error",
                         "message": "session configuration cannot change after audio starts",
                     })
@@ -240,33 +331,39 @@ async def realtime(socket: WebSocket):
                 live.word_timestamps = bool(body.get("word_timestamps", live.word_timestamps))
                 if "retry_blank_penalty" in body:
                     live.retry_blank_penalty = float(body["retry_blank_penalty"])
-                session = LiveSession(pipeline.recognizer, pipeline.rc6, live, emit)
+                session = LiveSession(pipeline.recognizer, pipeline.rc6, live, emit, request_id=request_id)
                 await session.start()
             elif kind in ("commit", "input_audio_buffer.commit"):
                 if session is not None:
                     await session.commit()
             elif kind in ("close", "session.close"):
+                close_reason = "client_close"
                 break
             else:
-                await socket.send_json(
-                    {"type": "error", "message": "unsupported event: " + kind})
+                await send({"type": "error", "message": "unsupported event: " + str(kind)})
     except WebSocketDisconnect:
         # The client vanished mid-utterance. Nothing to deliver, so drop the
         # tail rather than spend a decode nobody will receive.
-        log.info("realtime client disconnected")
+        close_reason = "client_disconnect"
     except Exception:
-        log.exception("realtime session failed")
+        close_reason = "session_error"
+        log.exception("realtime session failed request_id=%s", request_id)
         with contextlib.suppress(Exception):
-            await socket.send_json({"type": "error", "message": "session failed"})
+            await send({"type": "error", "message": "session failed"})
     else:
-        if session is not None:
-            with contextlib.suppress(Exception):
+        if session is not None and close_reason == "client_close":
+            try:
                 await session.finish()
+            except Exception:
+                close_reason = "finalization_error"
+                log.exception("realtime finalization failed request_id=%s", request_id)
     finally:
         if session is not None:
             await session.close()
         with contextlib.suppress(Exception):
             await socket.close()
+        observe("asr.websocket.close", reason=close_reason, audio_bytes=audio_bytes, audio_frames=audio_frames,
+                session_id=session.state.session_id if session is not None else None)
 
 
 def main() -> int:

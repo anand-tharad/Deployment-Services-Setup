@@ -19,6 +19,11 @@
 # only has to be written once.
 set -euo pipefail
 
+# Docker runs this script inside the chosen NMT image. From the deployment root,
+# select translation.backend in config.yaml and run:
+#   python3 deploy.py
+#   python3 tests/test_translation.py --config config.yaml
+
 MODEL_PORT="${MODEL_PORT:-8090}"
 SERVICE_PORT="${TRANSLATE_SERVICE_PORT:-8100}"
 MODEL_READY_TIMEOUT="${MODEL_READY_TIMEOUT:-1200}"   # vLLM: ~20 min for a 15 GB load, matching scripts/vllm-serve

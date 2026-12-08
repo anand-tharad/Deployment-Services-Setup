@@ -20,8 +20,12 @@ class JsonFormatter(logging.Formatter):
             "ts": round(record.created, 3),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
         }
+        observation = getattr(record, "observation", None)
+        if observation is None:
+            payload["message"] = record.getMessage()
+        else:
+            payload.update(observation)
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)

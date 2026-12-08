@@ -1,9 +1,12 @@
 """Send an audio file or microphone audio to the hospital ASR gateway.
 
-Examples:
-  python scripts/gateway_client.py --file Hindi.wav --type nemotron-streaming
-  python scripts/gateway_client.py --file recording.mp3 --type nemotron-batch
-  python scripts/gateway_client.py --mic --type nemotron-streaming
+Run from the deployment root after starting the gateway:
+
+    python3 gateway/scripts/gateway_client.py --file Hindi.wav --type nemotron-streaming --url ws://127.0.0.1:9416/v1/asr
+    python3 gateway/scripts/gateway_client.py --file recording.mp3 --type nemotron-batch --url ws://127.0.0.1:9416/v1/asr
+    python3 gateway/scripts/gateway_client.py --mic --type nemotron-streaming --url ws://127.0.0.1:9416/v1/asr
+
+File mode requires ffmpeg. Microphone mode requires sounddevice.
 """
 
 from __future__ import annotations

@@ -294,6 +294,10 @@ def _bind(lib_handle: C.CDLL) -> None:
         fn = getattr(lib_handle, name)
         fn.restype = restype
         fn.argtypes = argtypes
+    pre_itn = getattr(lib_handle, "nemo_speech_asr_result_transcript_no_itn", None)
+    if pre_itn is not None:
+        pre_itn.restype = c_char_p
+        pre_itn.argtypes = [void_p, c_size_t]
 
 
 _LIB = None
@@ -336,17 +340,24 @@ class Hypothesis(NamedTuple):
     confidence: float
     audio_processed: float
     words: tuple
+    text_no_itn: Optional[str] = None
 
 
 def _read_result(handle: C.c_void_p, want_words: bool) -> Hypothesis:
     api = lib()
     alternatives = api.nemo_speech_asr_result_alternative_count(handle)
     text = ""
+    text_no_itn = None
     confidence = 0.0
     words: tuple = ()
     if alternatives:
         raw = api.nemo_speech_asr_result_transcript(handle, 0)
         text = raw.decode("utf-8", "replace") if raw else ""
+        pre_itn = getattr(api, "nemo_speech_asr_result_transcript_no_itn", None)
+        if pre_itn is not None:
+            raw_no_itn = pre_itn(handle, 0)
+            if raw_no_itn is not None:
+                text_no_itn = raw_no_itn.decode("utf-8", "replace")
         confidence = api.nemo_speech_asr_result_confidence(handle, 0)
         if want_words:
             collected = []
@@ -366,6 +377,7 @@ def _read_result(handle: C.c_void_p, want_words: bool) -> Hypothesis:
         confidence=confidence,
         audio_processed=api.nemo_speech_asr_result_audio_processed(handle),
         words=words,
+        text_no_itn=text_no_itn,
     )
 
 
@@ -529,6 +541,7 @@ class Recognizer:
         stop_history_eou_ms: int = 800,
         batching: bool = True,
         state_arena_slots: int = 0,
+        itn_model_dir: str = "",
     ) -> None:
         api = lib()
         # Held on the instance so the pointers handed to create() stay valid for
@@ -560,6 +573,10 @@ class Recognizer:
             ingress_cohort_delay_us=0,
             state_arena_slots=state_arena_slots,
         )
+        self._postproc = (
+            PostprocConfig(size=C.sizeof(PostprocConfig), itn_model_dir=os.fsencode(itn_model_dir))
+            if itn_model_dir else None
+        )
         config = RecognizerConfig(
             size=C.sizeof(RecognizerConfig),
             backend=C.pointer(self._backend),
@@ -568,7 +585,7 @@ class Recognizer:
             decoder=None,
             vad=None,
             endpointing=C.pointer(self._endpointing),
-            postproc=None,
+            postproc=C.pointer(self._postproc) if self._postproc is not None else None,
             diar=None,
             batching=C.pointer(self._batching),
         )

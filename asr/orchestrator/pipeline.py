@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -115,6 +116,7 @@ class Pipeline:
             endpointing=False,  # one final per upload; this is a batch endpoint
             legacy_first_chunk=config.rc3.legacy_first_chunk,
             state_arena_slots=config.rc3.state_arena_slots,
+            itn_model_dir=os.environ.get("NEMOTRON_ITN_MODEL_DIR", ""),
         )
         log.info("RC3 ready in %.2fs (lazy mmap; first decode builds graphs)",
                  time.monotonic() - started)

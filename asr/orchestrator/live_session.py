@@ -109,12 +109,13 @@ class Session:
 
 class LiveSession:
     def __init__(self, recognizer, rc6, config: LiveConfig,
-                 emit: Callable[[dict], "asyncio.Future"]) -> None:
+                 emit: Callable[[dict], "asyncio.Future"], request_id: str = "") -> None:
         self.recognizer = recognizer
         self.rc6 = rc6
         self.config = config
         self._emit = emit
         self.state = Session()
+        self.request_id = request_id or self.state.session_id
         self._turn = None
         # One worker: the stream must be driven by a single thread.
         self._worker = ThreadPoolExecutor(
@@ -151,7 +152,7 @@ class LiveSession:
             language=self.config.language,
             blank_penalty=penalty,
             word_timestamps=self.config.word_timestamps,
-            request_id=self.state.session_id,
+            request_id=self.request_id,
             endpointing=self.config.endpointing,
             endpointing_ms=self.config.endpointing_ms,
         )
@@ -163,7 +164,8 @@ class LiveSession:
     def _make_rc6_turn(self, mode: str) -> Rc6Turn:
         return Rc6Turn(self.rc6, self.rc6.config.url, mode,
                        self.config.sample_rate, self.config.language,
-                       self.rc6.config.frame_ms, self.rc6.config.timeout_s)
+                       self.rc6.config.frame_ms, self.rc6.config.timeout_s,
+                       request_id=self.request_id)
 
     async def _open_primary(self):
         if self.config.primary == "rc6":
@@ -258,7 +260,7 @@ class LiveSession:
             if primary.prepared:
                 primary.prepared.close()
             await self._emit_final(utterance_id, primary.text.strip(),
-                                   primary_source, False, attempts)
+                                   primary_source, False, attempts, text_no_itn=primary.text_no_itn)
             return
 
         began = time.monotonic()
@@ -278,7 +280,7 @@ class LiveSession:
         chosen_name, chosen = self._choose(fallbacks)
         await self._emit_final(
             utterance_id, chosen.text.strip(), chosen_name, True, attempts,
-            retry_s=round(time.monotonic() - began, 3))
+            retry_s=round(time.monotonic() - began, 3), text_no_itn=chosen.text_no_itn)
 
     async def _fallbacks(self, primary: TurnResult, audio: bytes):
         """Whichever engines did not answer first."""
@@ -330,6 +332,7 @@ class LiveSession:
             result = await self._run(
                 self.recognizer.decode_prepared, prepared, self._rc3_options(penalty))
             out.text = (result.text or "").strip()
+            out.text_no_itn = result.text_no_itn
         except Exception as error:
             out.error = "%s: %s" % (type(error).__name__, error)
             log.exception("re-decode failed (session %s)", self.state.session_id)
@@ -340,7 +343,7 @@ class LiveSession:
     def _as_attempt(source: str, result: TurnResult) -> Dict:
         return {
             "source": source,
-            "text": result.text,
+            "text": result.text_no_itn,
             "error": result.error,
             "reused_encoding": result.reused_encoding,
             "elapsed_s": round(result.elapsed_s, 4),
@@ -364,11 +367,14 @@ class LiveSession:
         return ordered[0]
 
     async def _emit_final(self, utterance_id: int, text: str, source: str,
-                          retried: bool, attempts: List[Dict], retry_s: float = 0.0) -> None:
+                          retried: bool, attempts: List[Dict], retry_s: float = 0.0,
+                          text_no_itn: Optional[str] = None) -> None:
         await self._send(
             FINAL,
             utterance_id=utterance_id,
             text=text,
+            text_no_itn=text_no_itn,
+            text_itn=text,
             is_final=True,
             source=source,
             retried=retried,

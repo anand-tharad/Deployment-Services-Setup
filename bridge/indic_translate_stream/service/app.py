@@ -14,6 +14,18 @@ separately from the bridge in front of it.
 There is also a plain ``POST /v1/translate`` for one-shot translation. Nothing
 in the streaming path uses it; it exists so the model and the prompt contract
 can be exercised and benchmarked without constructing a session at all.
+
+From the deployment root, select translation.backend in config.yaml,
+run python3 deploy.py, then test the translation service directly:
+
+    python3 tests/test_translation.py --config config.yaml --mode both
+
+For direct development with an ONNX server already running and the
+requirements installed:
+
+    PYTHONPATH="$PWD/common:$PWD/bridge" TRANSLATE_BACKEND_KIND=onnx \
+      TRANSLATE_BACKEND_URL=http://127.0.0.1:8092 \
+      TRANSLATE_SERVICE_PORT=9414 python3 -m indic_translate_stream.service.app
 """
 
 from __future__ import annotations
@@ -33,6 +45,8 @@ except ImportError:  # pragma: no cover - deployment-only path
     sys.exit("pip install -r requirements.txt")
 
 from .. import backend as backend_factory
+from asr_observability import TransportObservability, current_request_id
+
 from .. import postprocess
 from ..backend.base import BackendError
 from ..config import Config
@@ -44,6 +58,7 @@ from ..logging_setup import configure as configure_logging
 log = logging.getLogger("translate.service")
 
 app = FastAPI(title="indic-translate-stream", version="0.1.0")
+app.add_middleware(TransportObservability, service="translation")
 _state: dict[str, Any] = {"config": None, "backend": None}
 
 
@@ -85,7 +100,8 @@ async def translate_once(body: dict) -> JSONResponse:
     if not text:
         return JSONResponse({"error": "text is required"}, status_code=400)
     config = _config()
-    display_text = await postprocess.apply_itn(text, config.postprocess)
+    # ASR owns source ITN and punctuation.
+    display_text = text
     try:
         result = await _backend().translate(
             display_text,
@@ -98,7 +114,7 @@ async def translate_once(body: dict) -> JSONResponse:
                 body.get("max_new_tokens") or config.backend.final_max_new_tokens
             ),
             timeout_s=float(body.get("timeout_s") or config.backend.final_timeout_s),
-            request_id="oneshot",
+            request_id=current_request_id(),
         )
     except BackendError as error:
         return JSONResponse({"error": str(error)}, status_code=502)

@@ -42,6 +42,7 @@ class Rc6Result:
     text: str
     elapsed_s: float
     finals: int = 0
+    text_no_itn: Optional[str] = None
 
 
 @dataclass
@@ -84,6 +85,13 @@ class Rc6Event:
 
     is_final: bool
     text: str
+    text_no_itn: Optional[str] = None
+
+
+def join_pre_itn(parts: List[Optional[str]]) -> Optional[str]:
+    if not parts or any(part is None for part in parts):
+        return None
+    return " ".join(part.strip() for part in parts if part).strip()
 
 
 class Rc6LiveStream:
@@ -99,11 +107,13 @@ class Rc6LiveStream:
     setting, so the caller's notion of a turn is the one that applies.
     """
 
-    def __init__(self, url: str, sample_rate: int, language: str, frame_ms: int = 160):
+    def __init__(self, url: str, sample_rate: int, language: str, frame_ms: int = 160,
+                 request_id: str = ""):
         self.url = url
         self.sample_rate = sample_rate
         self.language = language
         self.frame_ms = frame_ms
+        self.request_id = request_id
         self._socket = None
         self._reader = None
         self._events: "asyncio.Queue[Rc6Event]" = asyncio.Queue()
@@ -132,6 +142,7 @@ class Rc6LiveStream:
             "type": "session.update",
             "session": {
                 "sample_rate": self.sample_rate,
+                "request_id": self.request_id,
                 "language": self.language,
                 "automatic_punctuation": True,
                 "word_timestamps": False,
@@ -153,7 +164,8 @@ class Rc6LiveStream:
                 elif kind.endswith(".completed"):
                     self._partial = ""
                     self._events.put_nowait(
-                        Rc6Event(True, (event.get("transcript") or "").strip()))
+                        Rc6Event(True, (event.get("transcript") or "").strip(),
+                                 event.get("transcript_no_itn")))
                 elif kind == "error":
                     self._failure = (event.get("error") or {}).get("message", "RC6 error")
                     return
@@ -246,7 +258,7 @@ class Rc6Client:
         started = time.monotonic()
         try:
             async with self._slots:
-                text, finals = await asyncio.wait_for(
+                text, finals, text_no_itn = await asyncio.wait_for(
                     self._run(pcm16, sample_rate, language, request_id),
                     timeout=self.config.timeout_s,
                 )
@@ -261,11 +273,13 @@ class Rc6Client:
             raise Rc6Unavailable("RC6 failed: %s: %s" % (type(error).__name__, error))
 
         self.breaker.record_success()
-        return Rc6Result(text=text, elapsed_s=time.monotonic() - started, finals=finals)
+        return Rc6Result(text=text, elapsed_s=time.monotonic() - started, finals=finals,
+                         text_no_itn=text_no_itn)
 
     async def _run(self, pcm16, sample_rate, language, request_id):
         frame_bytes = max(2, (sample_rate * self.config.frame_ms // 1000) * 2)
         finals: List[str] = []
+        finals_no_itn: List[Optional[str]] = []
         partial = ""
 
         async with websockets.connect(self._url(), max_size=None) as socket:
@@ -273,6 +287,7 @@ class Rc6Client:
                 "type": "session.update",
                 "session": {
                     "sample_rate": sample_rate,
+                    "request_id": request_id,
                     "language": language,
                     "automatic_punctuation": True,
                     "word_timestamps": False,
@@ -293,6 +308,7 @@ class Rc6Client:
                         text = (event.get("transcript") or "").strip()
                         if text:
                             finals.append(text)
+                            finals_no_itn.append(event.get("transcript_no_itn"))
                         partial = ""
                     elif kind == "input_audio_buffer.committed":
                         return
@@ -316,7 +332,7 @@ class Rc6Client:
                 if not reader.done():
                     reader.cancel()
 
-        return " ".join(finals).strip(), len(finals)
+        return " ".join(finals).strip(), len(finals), join_pre_itn(finals_no_itn)
 
     def status(self) -> dict:
         return {

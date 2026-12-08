@@ -20,10 +20,8 @@
 # or, for the vllm profile:
 #   VLLM_MODEL_PATH=/path/to/bodhan-ai-translate
 #
-# Postprocessing (ITN/punctuation + post-translation cleanup) is off by
-# default -- POSTPROCESS_ENABLED=true in .env turns it on. Both services are
-# assumed to run as bare processes on the HOST (not containerized, not
-# requested), reached the same way bridge/gateway already reach asr/nmt:
+# Optional post-translation cleanup is off by default.
+# POSTPROCESS_ENABLED=true enables the cleanup service on the host, reached via
 # host.docker.internal. Soft defaults throughout (`:-`, not `:?`) because
 # compose interpolates every service's variables even when --profile
 # excludes it -- a required var here would break `up` for the OTHER profile.
@@ -33,6 +31,10 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.onnx
+      args:
+        CUDA_VERSION: ${CUDA_VERSION:-13.0.0}
+      additional_contexts:
+        observability: ../../common
     image: nmt-onnx:latest
     container_name: nmt-onnx
     restart: unless-stopped
@@ -46,13 +48,14 @@ services:
               capabilities: [gpu]
 
     extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "host.docker.internal=${HOST_GATEWAY_ADDRESS:-host-gateway}"
 
     environment:
+      TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
       TRANSLATE_ONNX_MODEL_DIR: /models/onnx
       TRANSLATE_ONNX_TOKENIZER_DIR: /models/tokenizer
+      TRANSLATE_ONNX_USE_KV_CACHE: ${TRANSLATE_ONNX_USE_KV_CACHE:-1}
       TRANSLATE_POSTPROCESS_ENABLED: ${POSTPROCESS_ENABLED:-false}
-      TRANSLATE_POSTPROCESS_ITN_URL: ${POSTPROCESS_ITN_URL:-http://host.docker.internal:5012/process}
       TRANSLATE_POSTPROCESS_POST_TRANSLATE_URL: ${POSTPROCESS_POST_TRANSLATE_URL:-http://host.docker.internal:5013/postprocess}
       TRANSLATE_POSTPROCESS_TIMEOUT_S: ${POSTPROCESS_TIMEOUT_S:-5.0}
 
@@ -60,9 +63,9 @@ services:
       - "${SERVICE_PORT:-9414}:8100"
 
     volumes:
-      - ${ONNX_MODEL_DIR:?set ONNX_MODEL_DIR to the exported onnx_fp16_v20 directory}:/models/onnx:ro
-      - ${ONNX_TOKENIZER_DIR:?set ONNX_TOKENIZER_DIR to the checkpoint directory carrying the tokenizer}:/models/tokenizer:ro
-      - ./logs:/app/logs
+      - "${ONNX_MODEL_DIR:?set ONNX_MODEL_DIR to the exported onnx_fp16_v20 directory}:/models/onnx:ro,z"
+      - "${ONNX_TOKENIZER_DIR:?set ONNX_TOKENIZER_DIR to the checkpoint directory carrying the tokenizer}:/models/tokenizer:ro,z"
+      - "${LOG_DIR:-./logs}:/app/logs:rw,z"
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]
@@ -76,6 +79,10 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.vllm
+      args:
+        CUDA_VERSION: ${CUDA_VERSION:-13.0.0}
+      additional_contexts:
+        observability: ../../common
     image: nmt-vllm:latest
     container_name: nmt-vllm
     restart: unless-stopped
@@ -89,16 +96,16 @@ services:
               capabilities: [gpu]
 
     extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "host.docker.internal=${HOST_GATEWAY_ADDRESS:-host-gateway}"
 
     environment:
+      TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
       TRANSLATE_MODEL_PATH: /models/vllm
       # This box shares its GPU with other work, so vLLM's own 0.90 default
       # (baked into Dockerfile.vllm for a dedicated box) is too high here --
       # override per deployment rather than editing the image.
       GPU_MEMORY_UTILIZATION: ${VLLM_GPU_MEMORY_UTILIZATION:-0.22}
       TRANSLATE_POSTPROCESS_ENABLED: ${POSTPROCESS_ENABLED:-false}
-      TRANSLATE_POSTPROCESS_ITN_URL: ${POSTPROCESS_ITN_URL:-http://host.docker.internal:5012/process}
       TRANSLATE_POSTPROCESS_POST_TRANSLATE_URL: ${POSTPROCESS_POST_TRANSLATE_URL:-http://host.docker.internal:5013/postprocess}
       TRANSLATE_POSTPROCESS_TIMEOUT_S: ${POSTPROCESS_TIMEOUT_S:-5.0}
 
@@ -106,8 +113,8 @@ services:
       - "${SERVICE_PORT:-9414}:8100"
 
     volumes:
-      - ${VLLM_MODEL_PATH:?set VLLM_MODEL_PATH to the bodhan-ai-translate checkpoint directory}:/models/vllm:ro
-      - ./logs:/app/logs
+      - "${VLLM_MODEL_PATH:?set VLLM_MODEL_PATH to the bodhan-ai-translate checkpoint directory}:/models/vllm:ro,z"
+      - "${LOG_DIR:-./logs}:/app/logs:rw,z"
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]

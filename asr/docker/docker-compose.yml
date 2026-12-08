@@ -20,6 +20,10 @@ services:
       dockerfile: docker/Dockerfile
       args:
         CUDA_ARCH: ${CUDA_ARCH:?run ./docker/build.sh instead of docker compose build directly, or export CUDA_ARCH yourself (nvidia-smi --query-gpu=compute_cap --format=csv,noheader, dot removed)}
+        CUDA_VERSION: ${CUDA_VERSION:-13.0.0}
+        NEMO_SPEECH_REPO: ${NEMO_SPEECH_REPO:-https://github.com/anand-tharad/NeMo-Speech.cpp.git}
+        NEMO_SPEECH_REF: ${NEMO_SPEECH_REF:-feat/per-request-blank-penalty}
+        ENABLE_HINDI_PUNCTUATION: ${ENABLE_HINDI_PUNCTUATION:-0}
     image: nemotron-orchestrator:latest
     container_name: nemotron-orchestrator
     restart: unless-stopped
@@ -38,6 +42,13 @@ services:
 
     environment:
       NEMOTRON_SERVER_LANGUAGE: ${NEMOTRON_SERVER_LANGUAGE:-hi-IN}
+      NEMOTRON_ITN_MODEL_DIR: ${NEMOTRON_ITN_MODEL_DIR:-}
+      NEMOTRON_PUNCT_MODEL_PATH: ${NEMOTRON_PUNCT_MODEL_PATH:-}
+      NEMOTRON_PUNCT_TOKENIZER_PATH: ${NEMOTRON_PUNCT_TOKENIZER_PATH:-}
+      NEMO_SPEECH_LOG_ITN: ${NEMO_SPEECH_LOG_ITN:-0}
+      NEMO_SPEECH_TIME_ITN: ${NEMO_SPEECH_TIME_ITN:-0}
+      NEMOTRON_LOG_WS_PAYLOADS: ${NEMOTRON_LOG_WS_PAYLOADS:-0}
+      TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
       # No default: this must point at the GGUF under the /models mount
       # below. A missing value fails loudly in docker/entrypoint.sh rather
       # than starting against nothing. The same file is used for RC6 inside
@@ -54,8 +65,10 @@ services:
     # Point MODEL_DIR at whatever host directory holds the GGUF named in
     # NEMOTRON_RC3_MODEL_PATH above.
     volumes:
-      - ${MODEL_DIR:-/home/user1/ASR/anand/exp/models}:/models:ro
-      - ./logs:/app/logs
+      # Shared SELinux labels allow the same assets to be used by multiple containers.
+      - "${MODEL_DIR:-/home/user1/ASR/anand/exp/models}:/models:ro,z"
+      - "${ITN_GRAMMARS_DIR:-./itn-grammars}:/itn-grammars:ro,z"
+      - "${LOG_DIR:-./logs}:/app/logs:rw,z"
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/ready"]

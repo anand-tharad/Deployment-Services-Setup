@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from asr_observability import observe, trace_headers
 from typing import Optional
 
 from ..config import BackendConfig
@@ -69,7 +70,7 @@ class OnnxBackend:
         async with self._gate:
             try:
                 response = await asyncio.wait_for(
-                    self._client.post("/translate", json=payload), timeout=timeout_s
+                    self._client.post("/translate", json=payload, headers=trace_headers()), timeout=timeout_s
                 )
             except asyncio.TimeoutError as error:
                 raise BackendError(
@@ -80,6 +81,8 @@ class OnnxBackend:
             except Exception as error:
                 raise BackendError(f"{type(error).__name__}: {error}") from error
 
+        observe("translation.backend.response", backend="onnx", backend_request_id=request_id,
+                status=response.status_code, duration_ms=round(watch.elapsed * 1000, 3))
         if response.status_code >= 400:
             body = response.text[:500]
             raise BackendError(

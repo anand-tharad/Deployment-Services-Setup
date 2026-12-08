@@ -1,0 +1,56 @@
+# ASR gateway
+
+The gateway is the public entry point. It receives PCM16 on `/v1/asr`,
+assigns a request ID, and streams or batches audio according to `asr_type`.
+It calls ASR and translation directly. It sends result snapshots with
+`text`, `translation`, and `is_final`. Final snapshots can also carry
+`raw_text` and `raw_translation`.
+
+## Defaults
+
+| Setting | Default |
+| --- | --- |
+| Published endpoint | Host `9416` → container `5020`, WebSocket `/v1/asr` |
+| Health endpoints | `/healthz` checks the process; `/readyz` probes ASR and translation |
+| Supported `asr_type` | `nemotron-streaming`, `nemotron-batch`, `bodhan-batch`, `hi-batch` |
+| Alternative ASR services | Bodhan and Hindi batch are disabled by default |
+| ASR upstream | `ws://host.docker.internal:9413/v1/realtime` in Compose |
+| Translation upstreams | `ws://host.docker.internal:9414/v1/translation` and `http://host.docker.internal:9414/v1/translate` |
+| Client audio | Mono PCM16 at `16000` Hz |
+| Session limits | `200` MiB batch spool cap; endpoint detection opt-in for Nemotron streaming, with `800 ms` silence threshold |
+| Target language | `eng_Latn` |
+| Payload logs | Off; request ID returned in the handshake and `session.started` |
+
+## Run and test
+
+From the deployment checkout root:
+
+```bash
+python3 deploy.py
+curl -fsS http://127.0.0.1:9416/readyz
+python3 tests/test_gateway.py --config config.yaml --wav sample.wav --end close
+python3 tests/test_gateway.py --config config.yaml --wav sample.wav --asr-type nemotron-batch
+```
+
+For a manual client with an ffmpeg-readable recording:
+
+```bash
+python3 gateway/scripts/gateway_client.py --file sample.wav \
+  --type nemotron-streaming --url ws://127.0.0.1:9416/v1/asr
+```
+
+For manual gateway deployment with its upstreams already running, run
+`python3 generate_env.py` from the checkout root to derive the URLs
+in `gateway/docker/.env`, then run
+`docker compose --env-file gateway/docker/.env -f gateway/docker/docker-compose.yml up -d --build`.
+
+## Changes that affect other settings
+
+| Change | Also update or verify |
+| --- | --- |
+| `gateway.port` | Update application clients, reverse-proxy routes, firewall rules, and external health probes. The test script reads the port from `--config`. |
+| ASR or NMT published port | The master launcher derives all three upstream URLs. With manual Compose, update `NEMOTRON_WS_URL`, `TRANSLATE_WS_URL`, and `TRANSLATE_HTTP_URL` as applicable. Verify with `/readyz`. |
+| `gateway.target_language` | The gateway forwards the target to translation in both modes. Update fixtures and expected outputs. Standalone bridge clients set their own target. |
+| Session input language | Clients supply `lang` in `session.start`. Use a language supported by ASR and by the deployed translation backend. |
+| Alternate batch backend | Configure the gateway process's `BODHAN_ENABLED`/`BODHAN_URL` or `HI_ENABLED`/`HI_ASR_URL` before selecting it from a client. Pass additional runtime variables to the gateway container explicitly when using Compose. |
+| Payload logging | Enable `observability.log_payloads` in master YAML to see events across services. A gateway-only toggle shows only gateway-side traffic. See [observability](../common/README.md). |

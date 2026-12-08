@@ -4,6 +4,14 @@ The public contract deliberately stays small: audio enters as PCM16 binary
 frames and result snapshots leave as JSON.  Nemotron's retry policy remains in
 the existing orchestrator; this service never decides between RC6, RC3-BP0,
 or RC3-BP1 itself.
+
+From the deployment root, run python3 deploy.py to start the stack, then:
+
+    python3 tests/test_gateway.py --config config.yaml --wav sample.wav
+
+For direct development with ASR and translation already running:
+
+    PYTHONPATH="$PWD/common" GATEWAY_PORT=9416 python3 gateway/gateway.py
 """
 
 from __future__ import annotations
@@ -25,6 +33,7 @@ import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from asr_observability import TransportObservability, connect_traced, current_request_id, observe, trace_headers
 
 
 LOG = logging.getLogger("asr_gateway")
@@ -57,6 +66,7 @@ class Settings:
 SETTINGS = Settings()
 SETTINGS.storage.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Hospital ASR Gateway", version="0.1.0")
+app.add_middleware(TransportObservability, service="gateway", perimeter=True)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # Restrict in production
@@ -70,7 +80,7 @@ class ProtocolError(ValueError):
 
 
 def _event_log(event: str, **fields: Any) -> None:
-    LOG.info("%s %s", event, json.dumps(fields, ensure_ascii=False, sort_keys=True))
+    observe(event, **fields)
 
 
 def _require_identifier(value: Any, name: str) -> str:
@@ -208,17 +218,15 @@ async def _send_error(socket: WebSocket, session: PublicSession | None, message:
 async def _translate_once(text: str, session: PublicSession) -> tuple[str, str, str, str]:
     """Returns (display_text, translation, raw_text, raw_translation).
 
-    /v1/translate now runs ITN before translating and a post-translation
-    cleanup after, returning both the processed and raw values. The
-    fallbacks below keep this working against an nmt/ container that
-    hasn't been rebuilt with that change yet -- it would simply never carry
-    "text"/"raw_text"/"raw_translation", a response this already ignored.
+    ASR supplies the source text. Translation may apply optional cleanup
+    to its output and includes the original translation when available.
     """
     if not text.strip():
         return "", "", "", ""
     body = {"text": text, "target_language": SETTINGS.target_language}
     async with httpx.AsyncClient(timeout=180.0) as client:
-        response = await client.post(SETTINGS.translate_http_url, json=body)
+        response = await client.post(SETTINGS.translate_http_url, json=body, headers=trace_headers())
+        observe("upstream.http.response", upstream="translation", status=response.status_code)
         response.raise_for_status()
     payload = response.json()
     translation = payload.get("translation")
@@ -233,7 +241,7 @@ async def _translate_once(text: str, session: PublicSession) -> tuple[str, str, 
     return display_text, translation, text, raw_translation
 
 
-async def _nemotron_batch(spool: PcmSpool, session: PublicSession) -> str:
+async def _nemotron_batch(spool: PcmSpool, session: PublicSession) -> tuple[str, str | None]:
     """Read the completed PCM/WAV turn through Nemotron's batch interaction mode.
 
     The orchestrator still owns RC6/RC3 fallback and receives the request-level
@@ -241,7 +249,7 @@ async def _nemotron_batch(spool: PcmSpool, session: PublicSession) -> str:
     replayed from it because this upstream API is a realtime WebSocket.
     """
     wav_path = await asyncio.to_thread(spool.build_wav)
-    async with websockets.connect(SETTINGS.asr_ws_url, max_size=None) as asr:
+    async with connect_traced(websockets.connect, SETTINGS.asr_ws_url, max_size=None) as asr:
         await asr.send(json.dumps({
             "type": "session.update",
             "session": {
@@ -259,15 +267,18 @@ async def _nemotron_batch(spool: PcmSpool, session: PublicSession) -> str:
         while True:
             raw = await asr.recv()
             event = json.loads(raw)
+            observe("upstream.websocket.receive", upstream="asr", payload=event)
             if event.get("type") == "final_transcript":
-                return str(event.get("text") or "")
+                return str(event.get("text") or ""), event.get("text_no_itn")
             if event.get("type") == "error":
                 raise RuntimeError(str(event.get("message") or "Nemotron batch error"))
 
 
 async def _bodhan_batch(spool: PcmSpool, session: PublicSession) -> str:
     wav_path = await asyncio.to_thread(spool.build_wav)
-    headers = {"X-API-Key": SETTINGS.bodhan_api_key} if SETTINGS.bodhan_api_key else {}
+    headers = trace_headers()
+    if SETTINGS.bodhan_api_key:
+        headers["X-API-Key"] = SETTINGS.bodhan_api_key
     async with httpx.AsyncClient(timeout=620.0) as client:
         # A normal file handle is a synchronous context manager; only the HTTP
         # client belongs in ``async with``.
@@ -283,6 +294,7 @@ async def _bodhan_batch(spool: PcmSpool, session: PublicSession) -> str:
                 },
                 files={"file": ("utterance.wav", audio, "audio/wav")},
             )
+        observe("upstream.http.response", upstream="bodhan", status=response.status_code)
         response.raise_for_status()
     payload = response.json()
     transcript = payload.get("transcript")
@@ -298,8 +310,10 @@ async def _hi_batch(spool: PcmSpool, session: PublicSession) -> str:
         with wav_path.open("rb") as audio:
             response = await client.post(
                 SETTINGS.hi_asr_url,
+                headers=trace_headers(),
                 files={"file": ("utterance.wav", audio, "audio/wav")},
             )
+        observe("upstream.http.response", upstream="hindi_asr", status=response.status_code)
         response.raise_for_status()
     payload = response.json()
     transcript = payload.get("text")
@@ -311,9 +325,10 @@ async def _hi_batch(spool: PcmSpool, session: PublicSession) -> str:
 async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) -> None:
     utterance_id = public.active()
     started = time.monotonic()
+    asr_raw_text = None
     try:
         if public.asr_type == "nemotron-batch":
-            text = await _nemotron_batch(spool, public)
+            text, asr_raw_text = await _nemotron_batch(spool, public)
         elif public.asr_type == "bodhan-batch":
             text = await _bodhan_batch(spool, public)
         else:
@@ -321,7 +336,7 @@ async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) 
         display_text, translation, raw_text, raw_translation = await _translate_once(text, public)
         await socket.send_json(public.result(
             utterance_id, display_text, translation, True,
-            raw_text=raw_text, raw_translation=raw_translation,
+            raw_text=asr_raw_text if asr_raw_text is not None else raw_text, raw_translation=raw_translation,
         ))
         _event_log(
             "batch_complete",
@@ -330,8 +345,6 @@ async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) 
             utterance_id=utterance_id,
             asr_type=public.asr_type,
             language=public.language,
-            text=display_text,
-            translation=translation,
             elapsed_s=round(time.monotonic() - started, 3),
         )
         public.finish_active()
@@ -347,10 +360,11 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
     """
     upstream_to_public: dict[int, int] = {}
     source_text: dict[int, str] = {}
+    raw_source_text: dict[int, str] = {}
     translation_text: dict[int, str] = {}
 
-    async with websockets.connect(SETTINGS.asr_ws_url, max_size=None) as asr, websockets.connect(
-        SETTINGS.translate_ws_url, max_size=None
+    async with connect_traced(websockets.connect, SETTINGS.asr_ws_url, max_size=None) as asr, connect_traced(
+        websockets.connect, SETTINGS.translate_ws_url, max_size=None
     ) as translator:
         await asr.send(json.dumps({
             "type": "session.update",
@@ -372,10 +386,14 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
             return "client", await socket.receive()
 
         async def next_asr() -> tuple[str, Any]:
-            return "asr", json.loads(await asr.recv())
+            event = json.loads(await asr.recv())
+            observe("upstream.websocket.receive", upstream="asr", payload=event)
+            return "asr", event
 
         async def next_translation() -> tuple[str, Any]:
-            return "translation", json.loads(await translator.recv())
+            event = json.loads(await translator.recv())
+            observe("upstream.websocket.receive", upstream="translation", payload=event)
+            return "translation", event
 
         tasks = {
             asyncio.create_task(next_client()),
@@ -385,15 +403,18 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
         closing = False
         try:
             while tasks:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(
+                    tasks, timeout=180 if closing else None, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    observe("gateway.drain_timeout")
+                    return
                 for task in done:
                     tasks.remove(task)
                     origin, event = await task
                     if origin == "client":
                         if event.get("type") == "websocket.disconnect":
-                            closing = True
-                            await asr.send(json.dumps({"type": "close"}))
-                            continue
+                            return
                         data = event.get("bytes")
                         if data is not None:
                             public.active()
@@ -426,17 +447,22 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                             utterance_id = public.finish_active()
                             upstream_to_public[upstream_id] = utterance_id
                             source_text[utterance_id] = str(event.get("text") or "")
+                            if isinstance(event.get("text_no_itn"), str):
+                                raw_source_text[utterance_id] = event["text_no_itn"]
                         elif kind == "error":
                             await _send_error(socket, public, str(event.get("message") or "Nemotron error"))
                         elif kind == "session_ended" and closing:
-                            return
+                            await translator.send(json.dumps(event))
+                            continue
                         tasks.add(asyncio.create_task(next_asr()))
                     else:
                         kind = event.get("type")
                         upstream_id = event.get("asr_utterance_id")
                         if upstream_id is None:
                             upstream_id = event.get("utterance_id")
-                        utterance_id = upstream_to_public.get(int(upstream_id or 0), public.active())
+                        utterance_id = upstream_to_public.get(int(upstream_id or 0))
+                        if utterance_id is None:
+                            utterance_id = public.active()
                         if kind == "translation_partial":
                             translation_text[utterance_id] = _join_translation(event)
                             await socket.send_json(public.result(
@@ -446,12 +472,11 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                                 False,
                             ))
                         elif kind == "translation_final":
-                            # The event's own source_text is authoritative now
-                            # (ITN'd server-side) -- prefer it over our own raw
-                            # ASR cache, reversed from before this mattered.
                             text = str(event.get("source_text") or source_text.get(utterance_id, ""))
                             translation = str(event.get("translation") or "")
-                            raw_text = str(event.get("raw_text") or source_text.get(utterance_id, ""))
+                            raw_text = raw_source_text.get(
+                                utterance_id, str(event.get("raw_text") or source_text.get(utterance_id, ""))
+                            )
                             raw_translation = str(event.get("raw_translation") or "")
                             await socket.send_json(public.result(
                                 utterance_id, text, translation, True,
@@ -463,9 +488,9 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                                 session_id=public.session_id,
                                 utterance_id=utterance_id,
                                 language=public.language,
-                                text=text,
-                                translation=translation,
                             )
+                        elif kind == "translation_session_ended" and closing:
+                            return
                         elif kind == "translation_error":
                             await _send_error(socket, public, str(event.get("message") or "translation error"))
                         tasks.add(asyncio.create_task(next_translation()))
@@ -568,6 +593,7 @@ async def asr_gateway(socket: WebSocket) -> None:
         )
         await socket.send_json({
             "type": "session.started",
+            "request_id": current_request_id(),
             "assessment_id": public.assessment_id,
             "session_id": public.session_id,
         })
@@ -611,4 +637,5 @@ async def asr_gateway(socket: WebSocket) -> None:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host=SETTINGS.host, port=SETTINGS.port)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    uvicorn.run(app, host=SETTINGS.host, port=SETTINGS.port, access_log=False)

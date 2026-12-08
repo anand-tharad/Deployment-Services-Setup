@@ -6,11 +6,11 @@ process, loaded once, started and stopped independently of the translation
 service. There is no off-the-shelf serving binary for a set of exported ONNX
 graphs the way there is for vLLM, so this is it.
 
-The decode loop (encoder -> initial decoder -> cached decoder, over the same
-KV-cache wiring: 72 cache tensors = 18 layers x 4) is carried over verbatim in
-substance from the checkpoint's own validated reference script,
-``test_IndicLLM_onnx.py`` on the model-training box. Two decoding strategies
-share that loop, both with repetition penalty and no-repeat-ngram:
+The default decode loop uses the initial decoder and then the cached decoder
+(72 cache tensors = 18 layers x 4). Set TRANSLATE_ONNX_USE_KV_CACHE=0 to run the
+full prefix at every decoding step and request only logits, as in
+test_IndicLLM_onnx_no_cache.py. Both paths support the same decoding strategies,
+repetition penalty and no-repeat-ngram:
 
 * **Beam search** (``beam_size`` > 1, default -- see ``DEFAULT_BEAM_SIZE``)
   is the default because plain greedy had a real failure mode on long,
@@ -30,6 +30,8 @@ not one of the translate/bridge pair scripts/stack restarts on a code change.
 
     TRANSLATE_ONNX_MODEL_DIR       required. Directory with encoder_model.onnx,
                                    decoder_model.onnx, decoder_with_past_model.onnx.
+                                   The decoder-with-past graph is needed only with KV caching.
+    TRANSLATE_ONNX_USE_KV_CACHE    "1" (default) or "0" for full-prefix decoding.
     TRANSLATE_ONNX_TOKENIZER_DIR   required. The checkpoint directory carrying
                                    the custom tokenizer (dict.SRC.json,
                                    dict.TGT.json, model.SRC, model.TGT, and the
@@ -45,6 +47,15 @@ and changed tokenizer internals (PreTrainedTokenizerBase's module,
 confirmed by hitting both while bringing this backend up. _check_transformers_
 version() fails loudly at import time instead of letting this fail deep
 inside a dynamic module import.
+
+From the deployment root with the ONNX requirements installed:
+
+    PYTHONPATH="$PWD/common:$PWD/nmt" PORT=8092 \
+      TRANSLATE_ONNX_MODEL_DIR=/path/to/onnx_export \
+      TRANSLATE_ONNX_TOKENIZER_DIR=/path/to/tokenizer_checkpoint \
+      python3 -m indic_translate_stream.onnx_server.app
+
+    python3 tests/test_translation.py --mode onnx --base-url http://127.0.0.1:8092
 """
 
 from __future__ import annotations
@@ -54,6 +65,8 @@ import os
 import sys
 import time
 from typing import Optional
+
+from asr_observability import TransportObservability
 
 os.environ.setdefault("USE_TF", "0")
 os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
@@ -72,6 +85,10 @@ log = logging.getLogger("translate.onnx_server")
 MODEL_DIR = os.environ.get("TRANSLATE_ONNX_MODEL_DIR", "")
 TOKENIZER_DIR = os.environ.get("TRANSLATE_ONNX_TOKENIZER_DIR", "")
 DEVICE = os.environ.get("TRANSLATE_ONNX_DEVICE", "cuda")
+_cache_setting = os.environ.get("TRANSLATE_ONNX_USE_KV_CACHE", "1").strip().lower()
+if _cache_setting not in {"1", "true", "0", "false"}:
+    raise ValueError("TRANSLATE_ONNX_USE_KV_CACHE must be 1, 0, true, or false")
+USE_KV_CACHE = _cache_setting in {"1", "true"}
 
 #: Beyond this many pieces, the per-request time budget this project assumes
 #: (a short ASR partial or final, not a document) no longer holds. Matches
@@ -86,6 +103,7 @@ NO_REPEAT_NGRAM_SIZE = 3
 EXPECTED_CACHE_TENSORS = 72
 
 app = FastAPI(title="indictrans2-onnx-server", version="0.1.0")
+app.add_middleware(TransportObservability, service="translation-onnx")
 _state: dict = {
     "encoder": None,
     "decoder": None,
@@ -186,27 +204,37 @@ def _load() -> None:
     log.info("loading ONNX sessions from %s (device=%s)", MODEL_DIR, DEVICE)
     encoder = _create_session(os.path.join(MODEL_DIR, "encoder_model.onnx"), DEVICE)
     decoder = _create_session(os.path.join(MODEL_DIR, "decoder_model.onnx"), DEVICE)
-    decoder_past = _create_session(
-        os.path.join(MODEL_DIR, "decoder_with_past_model.onnx"), DEVICE
-    )
-
+    expected_decoder_inputs = {
+        "decoder_input_ids", "decoder_attention_mask", "encoder_hidden_states", "encoder_attention_mask",
+    }
+    missing_inputs = expected_decoder_inputs - {item.name for item in decoder.get_inputs()}
+    if missing_inputs:
+        raise RuntimeError(f"decoder_model.onnx is missing inputs: {sorted(missing_inputs)}")
     decoder_outputs = [item.name for item in decoder.get_outputs()]
-    cached_outputs = [item.name for item in decoder_past.get_outputs()]
-    cached_inputs = [item.name for item in decoder_past.get_inputs()]
     encoder_outputs = [item.name for item in encoder.get_outputs()]
-
-    cached_base_inputs = {"decoder_input_ids", "decoder_attention_mask", "encoder_attention_mask"}
-    cached_cache_input_names = [n for n in cached_inputs if n not in cached_base_inputs]
-    initial_cache_output_names = decoder_outputs[1:]
-
-    if len(initial_cache_output_names) != EXPECTED_CACHE_TENSORS:
-        raise RuntimeError(f"expected {EXPECTED_CACHE_TENSORS} initial cache outputs, "
-                            f"got {len(initial_cache_output_names)}")
-    if len(cached_cache_input_names) != EXPECTED_CACHE_TENSORS:
-        raise RuntimeError(f"expected {EXPECTED_CACHE_TENSORS} cached decoder inputs, "
-                            f"got {len(cached_cache_input_names)}")
-
-    cache_mapping = list(zip(cached_cache_input_names, range(EXPECTED_CACHE_TENSORS)))
+    if "logits" not in decoder_outputs:
+        raise RuntimeError(f"decoder_model.onnx has no logits output: {decoder_outputs}")
+    decoder_outputs = ["logits", *(name for name in decoder_outputs if name != "logits")]
+    decoder_past = cache_mapping = cached_outputs = None
+    if USE_KV_CACHE:
+        decoder_past = _create_session(
+            os.path.join(MODEL_DIR, "decoder_with_past_model.onnx"), DEVICE
+        )
+        cached_outputs = [item.name for item in decoder_past.get_outputs()]
+        cached_base_inputs = {"decoder_input_ids", "decoder_attention_mask", "encoder_attention_mask"}
+        cached_cache_input_names = [
+            item.name for item in decoder_past.get_inputs() if item.name not in cached_base_inputs
+        ]
+        if len(decoder_outputs) - 1 != EXPECTED_CACHE_TENSORS:
+            raise RuntimeError(f"expected {EXPECTED_CACHE_TENSORS} initial cache outputs, "
+                                f"got {len(decoder_outputs) - 1}")
+        if len(cached_cache_input_names) != EXPECTED_CACHE_TENSORS:
+            raise RuntimeError(f"expected {EXPECTED_CACHE_TENSORS} cached decoder inputs, "
+                                f"got {len(cached_cache_input_names)}")
+        cache_mapping = list(zip(cached_cache_input_names, range(EXPECTED_CACHE_TENSORS)))
+    else:
+        # The export can still expose KV tensors. The no-cache path fetches logits only.
+        decoder_outputs = ["logits"]
 
     _state.update(
         encoder=encoder,
@@ -223,8 +251,8 @@ def _load() -> None:
         eos_token_id=tokenizer.eos_token_id,
     )
     log.info(
-        "backend=onnx model loaded model_dir=%s device=%s default_beam_size=%d",
-        MODEL_DIR, DEVICE, DEFAULT_BEAM_SIZE,
+        "backend=onnx model loaded model_dir=%s device=%s kv_cache=%s default_beam_size=%d",
+        MODEL_DIR, DEVICE, USE_KV_CACHE, DEFAULT_BEAM_SIZE,
     )
 
 
@@ -333,19 +361,17 @@ def _run_encoder(input_ids, attention_mask):
     return _state["encoder"].run(_state["encoder_outputs"], feed)[0]
 
 
-def _run_initial_decoder(encoder_hidden_states, encoder_attention_mask):
+def _run_prefix_decoder(sequences, encoder_hidden_states, encoder_attention_mask):
     import numpy as np
 
-    decoder_input_ids = np.array([[_state["decoder_start_token_id"]]], dtype=np.int64)
-    decoder_attention_mask = np.ones((1, 1), dtype=np.int64)
+    decoder_input_ids = np.asarray(sequences, dtype=np.int64)
     feed = {
         "decoder_input_ids": decoder_input_ids,
-        "decoder_attention_mask": decoder_attention_mask,
+        "decoder_attention_mask": np.ones_like(decoder_input_ids),
         "encoder_hidden_states": encoder_hidden_states,
         "encoder_attention_mask": encoder_attention_mask,
     }
-    outputs = _state["decoder"].run(_state["decoder_outputs"], feed)
-    return outputs[0], outputs[1:]
+    return _state["decoder"].run(_state["decoder_outputs"], feed)
 
 
 def _run_cached_decoder(token_id, generated_length, encoder_attention_mask, cache_outputs):
@@ -380,7 +406,7 @@ def _beam_search_decode(
     decoder_start_token_id: int,
     start_time: float,
 ):
-    """Standard beam search over the same encoder/cached-decoder ONNX graphs
+    """Standard beam search over the same ONNX graphs
     the greedy path below uses -- tried as a fix for a real failure mode
     greedy showed on long, clause-chained Hindi sentences: predicting EOS
     early and silently dropping the sentence's back half (observed:
@@ -400,24 +426,9 @@ def _beam_search_decode(
     """
     import numpy as np
 
-    def encoder_rows(n):
-        return (
-            np.repeat(encoder_hidden_states, n, axis=0),
-            np.repeat(encoder_attention_mask, n, axis=0),
-        )
-
-    enc_hidden, enc_mask = encoder_rows(beam_size)
-    decoder_input_ids = np.full((beam_size, 1), decoder_start_token_id, dtype=np.int64)
-    decoder_attention_mask = np.ones((beam_size, 1), dtype=np.int64)
-    outputs = _state["decoder"].run(
-        _state["decoder_outputs"],
-        {
-            "decoder_input_ids": decoder_input_ids,
-            "decoder_attention_mask": decoder_attention_mask,
-            "encoder_hidden_states": enc_hidden,
-            "encoder_attention_mask": enc_mask,
-        },
-    )
+    enc_hidden = np.repeat(encoder_hidden_states, beam_size, axis=0)
+    enc_mask = np.repeat(encoder_attention_mask, beam_size, axis=0)
+    outputs = _run_prefix_decoder([[decoder_start_token_id]] * beam_size, enc_hidden, enc_mask)
     # Every row is identical here -- same start token, same source, replicated
     # beam_size times. Seed beam_size *distinct* beams from one row's top-k
     # instead of treating this as a real (already-diverged) beam step.
@@ -437,17 +448,18 @@ def _beam_search_decode(
 
     while sequences and generated_length < max_target_length:
         active = len(sequences)
-        last_tokens = np.array([[seq[-1]] for seq in sequences], dtype=np.int64)
-        decoder_attention_mask = np.ones((active, generated_length), dtype=np.int64)
-        enc_hidden, enc_mask = encoder_rows(active)
-        feed = {
-            "decoder_input_ids": last_tokens,
-            "decoder_attention_mask": decoder_attention_mask,
-            "encoder_attention_mask": enc_mask,
-        }
-        for input_name, cache_index in _state["cache_mapping"]:
-            feed[input_name] = cache[cache_index]
-        outputs = _state["decoder_past"].run(_state["cached_outputs"], feed)
+        if USE_KV_CACHE:
+            last_tokens = np.array([[seq[-1]] for seq in sequences], dtype=np.int64)
+            feed = {
+                "decoder_input_ids": last_tokens,
+                "decoder_attention_mask": np.ones((active, generated_length), dtype=np.int64),
+                "encoder_attention_mask": enc_mask[:active],
+            }
+            for input_name, cache_index in _state["cache_mapping"]:
+                feed[input_name] = cache[cache_index]
+            outputs = _state["decoder_past"].run(_state["cached_outputs"], feed)
+        else:
+            outputs = _run_prefix_decoder(sequences, enc_hidden[:active], enc_mask[:active])
         step_logits = outputs[0][:, -1, :].astype(np.float32)
         cache = list(outputs[1:])
 
@@ -529,8 +541,8 @@ def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
             start,
         )
     else:
-        logits, cache_outputs = _run_initial_decoder(encoder_hidden_states, attention_mask)
         generated_tokens = [_state["decoder_start_token_id"]]
+        logits, *cache_outputs = _run_prefix_decoder([generated_tokens], encoder_hidden_states, attention_mask)
         next_token = _select_next_token(logits[0, -1], generated_tokens)
         ttft_s = time.perf_counter() - start
 
@@ -542,9 +554,12 @@ def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
             generated_tokens.append(next_token)
             if len(generated_tokens) >= max_target_length:
                 break
-            logits, cache_outputs = _run_cached_decoder(
-                next_token, len(generated_tokens), attention_mask, cache_outputs
-            )
+            if USE_KV_CACHE:
+                logits, cache_outputs = _run_cached_decoder(
+                    next_token, len(generated_tokens), attention_mask, cache_outputs
+                )
+            else:
+                (logits,) = _run_prefix_decoder([generated_tokens], encoder_hidden_states, attention_mask)
             next_token = _select_next_token(logits[0, -1], generated_tokens)
 
         output_tokens = generated_tokens[1:]
@@ -562,7 +577,7 @@ def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
 
 
 def main() -> int:
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8090")))
     return 0
 

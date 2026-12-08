@@ -10,6 +10,19 @@ Spark (GB10) box. This document covers both getting it running there again
 from scratch, and what to check when moving it to a different machine --
 specifically an **H200** (x86_64, Hopper), the real production target.
 
+## Module guides
+
+| Module | Guide |
+| --- | --- |
+| Nemotron ASR and native RC3/RC6 | [ASR](asr/README.md) |
+| Hindi number normalization | [ITN](asr/ITN.md) |
+| Hindi-Punk FP16 | [Punctuation](asr/PUNCTUATION.md) |
+| ONNX and vLLM translation | [Translation](nmt/README.md) |
+| Standalone ASR and translation relay | [Bridge](bridge/README.md) |
+| Public WebSocket | [Gateway](gateway/README.md) |
+| Request IDs, timings, and JSON payloads | [Observability](common/README.md) |
+| Independent smoke tests | [Tests](tests/README.md) |
+
 ## Architecture
 
 ```
@@ -28,8 +41,7 @@ clinician / app
 
 bridge (:8200 -> 9415) -- standalone test path only. Talks to the same
 asr/nmt containers but is NOT what gateway/ uses; gateway/ talks to asr/nmt
-directly. Keep both running if you want both the dev path (bridge +
-scripts/stream_wav.py) and the production path (gateway) available.
+directly. Run the bridge only when you need its standalone API or tests.
 ```
 
 `asr/` and `nmt/` each bundle a model-loading process with the
@@ -60,117 +72,101 @@ pure HTTP/WebSocket clients with no GPU at all.
   deploying to** -- on a clean H200 box you may not need to remap at all,
   and could use each service's own natural default port instead.
 
+## RHEL and other Linux hosts
+
+Use the same Compose files on Docker Engine with the Compose v2 plugin and
+BuildKit. The CUDA images supply their own Ubuntu userspace. Use a Compose
+release that supports `build.additional_contexts` for gateway, bridge, and NMT.
+
+- Model, tokenizer, and ITN grammar mounts are read-only with the shared
+  SELinux label (`ro,z`). Log mounts are writable (`rw,z`).
+  Docker ignores relabeling on hosts without SELinux.
+- Use dedicated host directories for model and grammar mounts. Docker can
+  relabel their contents on SELinux hosts. Set `MODEL_DIR` and
+  `ITN_GRAMMARS_DIR` for ASR, and the profile-specific model and tokenizer
+  paths for NMT. If you set `LOG_DIR`, create it before startup and give
+  the container user (UID/GID `1000:1000`) write access. SELinux labels do
+  not change ownership or file permissions.
+- `host.docker.internal` resolves via Docker's `host-gateway` by default.
+  Set `HOST_GATEWAY_ADDRESS` in the gateway, bridge, or NMT dotenv file
+  if that host requires an explicit reachable IP. Check the gateway's
+  `/readyz` after startup to verify upstream connectivity.
+- Install the NVIDIA Container Toolkit for the host distribution and verify
+  GPU access with the container smoke test above. Set `CUDA_VERSION` in
+  the ASR or NMT Compose dotenv file if the host driver and chosen backend
+  require another image tag. For ASR's plain build, export it in the shell.
+  ASR still detects the GPU architecture on the target host.
+
 ## Build order
 
-Dependency order: `asr` and `nmt` first (gateway/bridge need them
-reachable), then `bridge`/`gateway` in either order.
+### One-command deployment
 
-### 1. `asr/`
-
-```bash
-cd asr/docker
-cat > .env <<'EOF'
-NEMOTRON_RC3_MODEL_PATH=/models/<path under the mounted model dir>.gguf
-NEMOTRON_SERVER_PORT=9413
-EOF
-sudo ./build.sh --plain   # detects CUDA_ARCH from nvidia-smi, APPENDS it to
-                          # this same .env -- don't hand-set it, and don't
-                          # assume last box's value (121 on this DGX) still
-                          # applies after a move (90 on Hopper/H200)
-sudo docker run --rm --gpus all -p 9413:8090 \
-    -v /path/to/models:/models:ro \
-    -e NEMOTRON_RC3_MODEL_PATH=/models/<file>.gguf \
-    nemotron-orchestrator:latest
-curl http://127.0.0.1:9413/ready
-```
-
-**On DGX 3 (this box)**, the real, already-confirmed-working values:
-```bash
-sudo docker run --rm --gpus all -p 9413:8090 \
-    -v /home/user1/ASR/anand/exp/models:/models:ro \
-    -e NEMOTRON_RC3_MODEL_PATH=/models/from-spark-finetune_hi/FastConformer-Transducer-BPE-Prompt-Streaming-new-1-averaged.gguf \
-    nemotron-orchestrator:latest
-```
-
-`NEMOTRON_SERVER_PORT=9413` matters even if you start the container with a
-plain `docker run -p 9413:8090` (as above) rather than `docker compose`:
-`asr/docker/docker-compose.yml`'s own port mapping defaults to
-`${NEMOTRON_SERVER_PORT:-8090}:8090`, which collides with whatever
-bare-metal process already owns `8090` on a box like this one -- setting it
-here means compose and a plain `docker run` agree on the same port instead
-of one of them silently falling back to a taken one.
-
-### 2. `nmt/` -- pick one profile
+Edit `config.yaml` at the checkout root and run:
 
 ```bash
-cd nmt/docker
-cat > .env <<'EOF'
-ONNX_MODEL_DIR=/path/to/onnx_fp16_v20
-ONNX_TOKENIZER_DIR=/path/to/checkpoint_dir
-# or, for the vllm profile instead:
-# VLLM_MODEL_PATH=/path/to/bodhan-ai-translate
-SERVICE_PORT=9414
-EOF
-sudo docker compose --env-file .env --profile onnx up -d --build
-curl http://127.0.0.1:9414/health
-curl -X POST http://127.0.0.1:9414/v1/translate -H 'Content-Type: application/json' \
-    -d '{"text": "मुझे चार दिन से बुखार है"}'
+python3 deploy.py
 ```
-**On DGX 3 (this box)**, the real, already-confirmed-working `.env` --
-both backends' paths can sit in the same file at once, since Compose only
-ever reads the one belonging to whichever `--profile` you actually start:
 
-    cat > .env <<'EOF'
-    ONNX_MODEL_DIR=/home/user1/NeMo/IndicLLM_Awadhi/onnx_fp16_v20
-    ONNX_TOKENIZER_DIR=/home/user1/NeMo/IndicLLM_Awadhi/checkpoint_hindi_fp16_v20
-    VLLM_MODEL_PATH=/home/user1/nmt/bodhan-ai-translate
-    SERVICE_PORT=9414
-    EOF
+The launcher uses the existing Compose files, detects the CUDA architecture,
+checks the configured model assets, builds the images, and starts ASR and the
+selected translation backend before the optional bridge and the gateway. It
+waits for container health and then checks gateway `/readyz`. The YAML
+is the source of deployment settings, so separate component `.env` files
+are unnecessary for this path.
 
-**Postprocessing (ITN/punctuation + post-translation cleanup), optional --
-off by default.** Two services the container reaches on the HOST (not
-containerized, not part of this repo), via `host.docker.internal` the same
-way `bridge/`/`gateway/` already reach `asr/`/`nmt/`. Only add these to
-`.env` once both services are actually running on the box:
+- Select `onnx` or `vllm` under `translation.backend`.
+  Only the selected backend's model directories are needed.
+- Set ASR's model directory and GGUF path. For Hindi ITN, enable it and
+  supply the directory containing the `hi/` FAR bundle. Alternatively,
+  set the fork checkout and its Pynini-enabled Python executable to export
+  missing FARs during deployment. For Hindi-Punk, enable punctuation and
+  supply the converted FP16 model and matching tokenizer under the ASR
+  model directory.
+- Set `asr.nemo_speech_ref` to the branch or tag containing the native
+  changes you want in the image. The source is fetched during the build.
+- Use `python3 deploy.py --check` for validation without starting
+  services, `--no-build` to reuse images, or
+  `--config /path/to/site.yaml` for a different host's settings.
+
+Change values in the master YAML when using the launcher. It derives
+container model paths and the downstream ASR/NMT URLs from that file.
+Use `--no-build` for runtime-only settings when the required images
+already exist. Rebuild for a new NeMo-Speech.cpp ref, CUDA image, or
+punctuation GPU dependencies. The module guides cover manual Compose
+overrides and the matching client or test settings.
+
+### Manual deployment
+
+Edit `config.yaml` and generate the four component dotenv files from the
+checkout root on the deployment host:
 
 ```bash
-cat >> .env <<'EOF'
-POSTPROCESS_ENABLED=true
-POSTPROCESS_ITN_URL=http://host.docker.internal:5012/process
-POSTPROCESS_POST_TRANSLATE_URL=http://host.docker.internal:5013/postprocess
-EOF
+python3 generate_env.py
 ```
 
-With this on, `translation_final` events and `/v1/translate` responses gain
-`raw_text`/`raw_translation` fields alongside the now-postprocessed
-`text`/`translation` -- see `nmt/indic_translate_stream/postprocess.py`. If
-either service is down or times out, the pipeline falls back to the
-unprocessed values rather than failing the utterance.
+The script creates `asr/docker/.env`, `nmt/docker/.env`,
+`bridge/docker/.env`, and `gateway/docker/.env`. It derives upstream
+URLs from the configured ports and selects the NMT profile with
+`COMPOSE_PROFILES`. It generates a bridge file even when the master
+launcher leaves the bridge disabled. Use `--force` to replace existing
+files after editing the YAML, or `--config /path/to/site.yaml` for a
+different host. The generated files are ignored by Git.
 
-### 3. `bridge/` (optional -- standalone/dev testing only)
+Start ASR and NMT before the gateway or bridge:
 
 ```bash
-cd bridge/docker
-sudo docker compose up -d --build
-curl http://127.0.0.1:9415/health
-python3 scripts/stream_wav.py some.wav --combined --url ws://127.0.0.1:9415/v1/realtime
+docker compose --env-file asr/docker/.env -f asr/docker/docker-compose.yml up -d --build --wait
+docker compose --env-file nmt/docker/.env -f nmt/docker/docker-compose.yml up -d --build --wait
+docker compose --env-file gateway/docker/.env -f gateway/docker/docker-compose.yml up -d --build --wait
+curl -fsS http://127.0.0.1:9416/readyz
 ```
 
-### 4. `gateway/` -- the production entry point
-
-`gateway/scripts/gateway_client.py` (copied into this repo from
-`asr_gateway/scripts/`, same reasoning as every other copied source file
-here -- so testing this component doesn't depend on a path outside this
-repo that won't exist on a different machine) is the real test client:
-
-```bash
-cd gateway/docker
-sudo docker compose up -d --build
-curl http://127.0.0.1:9416/healthz
-curl http://127.0.0.1:9416/readyz    # proves asr+nmt are actually reachable
-python3 ../scripts/gateway_client.py \
-    --file some.wav --type nemotron-streaming --url ws://127.0.0.1:9416/v1/asr
-```
+If generation leaves `CUDA_ARCH` empty, run `bash asr/docker/build.sh`
+on the GPU host before starting ASR. The generator writes files only.
+For manual deployment with Hindi ITN enabled, export the FARs first using
+the [ITN guide](asr/ITN.md). Use the [bridge guide](bridge/README.md) to
+start the optional bridge, and the [smoke tests](tests/README.md) to verify
+each service.
 
 ## Moving to a different machine (e.g. the H200)
 

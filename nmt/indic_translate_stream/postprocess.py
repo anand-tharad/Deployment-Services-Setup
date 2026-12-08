@@ -12,6 +12,7 @@ HTTP call made at all.
 from __future__ import annotations
 
 import logging
+from asr_observability import observe, trace_headers
 
 from .config import PostprocessConfig
 
@@ -58,14 +59,14 @@ async def apply_post_translation(english: str, hindi: str, config: PostprocessCo
 
         async with httpx.AsyncClient(timeout=config.timeout_s) as client:
             response = await client.post(
-                config.post_translate_url, json={"english": english, "hindi": hindi}
+                config.post_translate_url, json={"english": english, "hindi": hindi}, headers=trace_headers()
             )
             response.raise_for_status()
         output = response.json().get("output")
         if not isinstance(output, str):
             raise ValueError("response had no output field")
         if output != english:
-            log.info("post-translation cleanup changed the text: %r -> %r", english, output)
+            observe("translation.cleanup.changed", payload={"before": english, "after": output})
         return output
     except Exception:
         log.warning("post-translation service failed, using raw translation", exc_info=True)

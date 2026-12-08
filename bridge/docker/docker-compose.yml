@@ -4,6 +4,8 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      additional_contexts:
+        observability: ../../common
     image: bridge:latest
     container_name: bridge
     restart: unless-stopped
@@ -11,9 +13,10 @@ services:
     # Reaches asr/'s and nmt/'s published host ports -- both are separate
     # containers, not composed together here.
     extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "host.docker.internal=${HOST_GATEWAY_ADDRESS:-host-gateway}"
 
     environment:
+      TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
       TRANSLATE_ORCHESTRATOR_ASR_URL: ${ASR_URL:-ws://host.docker.internal:9413/v1/realtime}
       TRANSLATE_ORCHESTRATOR_TRANSLATION_URL: ${TRANSLATION_URL:-ws://host.docker.internal:9414/v1/translation}
 
@@ -21,7 +24,7 @@ services:
       - "${BRIDGE_PORT:-9415}:8200"
 
     volumes:
-      - ./logs:/app/logs
+      - "${LOG_DIR:-./logs}:/app/logs:rw,z"
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8200/health"]

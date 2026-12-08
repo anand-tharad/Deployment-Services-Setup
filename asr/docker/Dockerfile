@@ -70,7 +70,7 @@ ARG CUDA_ARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build git pkg-config \
-        libsentencepiece-dev ca-certificates \
+        libsentencepiece-dev ca-certificates gcc-12 g++-12 perl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
@@ -85,13 +85,15 @@ WORKDIR /build/nemo-speech
 # only the ASR C ABI is loaded by the orchestrator).
 RUN git submodule update --init llama.cpp third_party/cpp-httplib
 
+RUN STATIC=1 CC=gcc-12 CXX=g++-12 scripts/build_itn_deps.sh
+
 # Only pass -DCMAKE_CUDA_ARCHITECTURES when CUDA_ARCH was actually given --
 # passing it as an empty string would override ggml's own "portable default"
 # fallback with nothing, which is worse than not passing the flag at all.
 RUN if [ -n "${CUDA_ARCH}" ]; then \
-        scripts/configure.sh cuda-server -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}"; \
+        scripts/configure.sh cuda-server -DNEMO_SPEECH_WITH_NORM=ON -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}"; \
     else \
-        scripts/configure.sh cuda-server; \
+        scripts/configure.sh cuda-server -DNEMO_SPEECH_WITH_NORM=ON; \
     fi \
     && cmake --build --preset cuda-server -j"$(nproc)"
 
@@ -116,6 +118,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY orchestrator/requirements.txt /tmp/requirements.txt
 RUN pip3 install --no-cache-dir --break-system-packages -r /tmp/requirements.txt
 
+ARG ENABLE_HINDI_PUNCTUATION=0
+RUN if [ "${ENABLE_HINDI_PUNCTUATION}" = "1" ]; then \
+        pip3 install --no-cache-dir --break-system-packages --only-binary=:all: \
+            onnxruntime-gpu==1.32.0 numpy tokenizers \
+            nvidia-cudnn-cu13==9.26.0.51 nvidia-cublas==13.4.1.3 nvidia-cuda-runtime==13.2.86; \
+    fi
+
 WORKDIR /app
 RUN mkdir -p /app/lib /app/orchestrator
 
@@ -130,6 +139,7 @@ COPY --from=builder /build/nemo-speech/build/cuda-server/bin/ /app/lib/
 # benchmark.py / live_eval.py / the *_client.py or test_*.py scripts -- those
 # are dev tooling the running service never imports.
 COPY orchestrator/app.py orchestrator/audio.py orchestrator/config.py \
+     orchestrator/hindi_punctuation.py \
      orchestrator/live_session.py orchestrator/pipeline.py \
      orchestrator/nemo_sdk.py orchestrator/rc6_client.py orchestrator/engines.py \
      /app/orchestrator/

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The bridge: the only endpoint a microphone client talks to.
+"""The standalone bridge for relaying ASR and translation events.
 
 Why a bridge at all, rather than a listener on the ASR socket: an ASR session
 belongs to whoever opened it and is driven by the audio pushed into it. There
@@ -16,6 +16,18 @@ used to get by pointing here instead, plus translation events it can ignore.
 What this process does not do: interpret transcripts, hold translation state,
 or run LA-2. All of that lives in the translation service, which is reachable
 and testable without it.
+
+From the deployment root, enable bridge.enabled in config.yaml and run
+python3 deploy.py. With both upstreams ready, test with:
+
+    python3 tests/test_bridge.py --config config.yaml --wav sample.wav
+
+For direct development with the requirements installed:
+
+    PYTHONPATH="$PWD/common:$PWD/nmt" \
+      TRANSLATE_ORCHESTRATOR_ASR_URL=ws://127.0.0.1:9413/v1/realtime \
+      TRANSLATE_ORCHESTRATOR_TRANSLATION_URL=ws://127.0.0.1:9414/v1/translation \
+      TRANSLATE_ORCHESTRATOR_PORT=9415 python3 -m indic_translate_stream.orchestrator.app
 """
 
 from __future__ import annotations
@@ -37,6 +49,8 @@ except ImportError:  # pragma: no cover - deployment-only path
 
 from ..config import Config
 from ..core import events as ev
+from asr_observability import TransportObservability
+
 from ..logging_setup import configure as configure_logging
 from .clients import AsrConnection, TranslationConnection, UpstreamUnavailable
 from .combine import Combiner
@@ -44,6 +58,7 @@ from .combine import Combiner
 log = logging.getLogger("translate.bridge")
 
 app = FastAPI(title="indic-translate-stream bridge", version="0.1.0")
+app.add_middleware(TransportObservability, service="bridge")
 _state: dict[str, Any] = {"config": None}
 
 #: Transcript events worth forwarding to the translation service. Everything

@@ -31,6 +31,7 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 COPY gateway.py /app/gateway.py
+COPY --from=observability asr_observability.py /app/asr_observability.py
 
 RUN useradd --uid 1000 --create-home --shell /bin/bash gateway \
     && mkdir -p /app/runtime/gateway \

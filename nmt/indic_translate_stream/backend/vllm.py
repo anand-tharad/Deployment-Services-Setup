@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from asr_observability import observe, payload_logging_enabled, trace_headers
 from typing import Optional
 
 from ..config import BackendConfig
@@ -111,9 +112,13 @@ class VllmBackend:
         prompt_tokens: Optional[int] = None
         completion_tokens: Optional[int] = None
         finish_reason: Optional[str] = None
+        log_deltas = payload_logging_enabled()
 
         try:
-            async with self._client.stream("POST", "/chat/completions", json=payload) as response:
+            observe("translation.backend.request", backend="vllm", backend_request_id=request_id, payload=payload)
+            async with self._client.stream(
+                "POST", "/chat/completions", json=payload, headers=trace_headers()
+            ) as response:
                 if response.status_code >= 400:
                     body = (await response.aread()).decode("utf-8", "replace")[:500]
                     raise BackendError(f"vLLM returned {response.status_code}: {body}")
@@ -128,6 +133,8 @@ class VllmBackend:
                     except json.JSONDecodeError:
                         log.warning("undecodable stream chunk (request %s)", request_id)
                         continue
+                    if log_deltas:
+                        observe("translation.backend.delta", backend="vllm", backend_request_id=request_id, payload=event)
                     usage = event.get("usage")
                     if usage:
                         prompt_tokens = usage.get("prompt_tokens")
@@ -149,6 +156,8 @@ class VllmBackend:
         except Exception as error:
             raise BackendError(f"{type(error).__name__}: {error}") from error
 
+        observe("translation.backend.response", backend="vllm", backend_request_id=request_id,
+                duration_ms=round(watch.elapsed * 1000, 3), finish_reason=finish_reason)
         if finish_reason == "length":
             # Not an error -- but a truncated translation whose prefix LA-2
             # would happily commit, so it is worth seeing in the logs.
