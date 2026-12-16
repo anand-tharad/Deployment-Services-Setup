@@ -71,6 +71,15 @@ if [[ -n "${NEMOTRON_ITN_MODEL_DIR:-}" ]]; then
     # A per-language root loads its grammar on the first final (all pooled copies at
     # once: ~2.5 s for 10). Pointing at the server language's dir loads it at startup.
     itn_dir="${NEMOTRON_ITN_MODEL_DIR}"
+    # Grammar variant that leaves spoken decimals as words (translation reads them).
+    if [[ "${NEMOTRON_ITN_KEEP_DECIMAL_WORDS:-0}" == "1" ]]; then
+        itn_dir="${NEMOTRON_ITN_MODEL_DIR}/keep_decimal_words"
+        if [[ ! -d "${itn_dir}" ]]; then
+            log "FATAL: NEMOTRON_ITN_KEEP_DECIMAL_WORDS=1 but ${itn_dir} does not exist"
+            exit 1
+        fi
+        log "ITN: spoken decimals kept as words (${itn_dir})"
+    fi
     lang_dir="${itn_dir}/${NEMOTRON_SERVER_LANGUAGE%%-*}"
     if [[ ! -f "${itn_dir}/tokenize_and_classify.far" && -f "${lang_dir}/tokenize_and_classify.far" ]]; then
         itn_dir="${lang_dir}"

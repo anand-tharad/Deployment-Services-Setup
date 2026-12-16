@@ -25,6 +25,9 @@ x-deployment:
       enabled: true
       # FARs deployed on spark-d341 (asr/itn-grammars/README.md).
       grammar_dir: asr/itn-grammars
+      # true: spoken decimals stay words ("टू पॉइंट वन", not 2.1) so translation reads
+      # them; uses <grammar_dir>/keep_decimal_words/hi (asr/ITN.md).
+      keep_decimal_words: false
       # Optional. If set, missing FAR files are exported before building.
       source_dir: ""
       python: python3

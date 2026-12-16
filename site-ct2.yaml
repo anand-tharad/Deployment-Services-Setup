@@ -24,6 +24,9 @@ x-deployment:
     itn:
       enabled: true
       grammar_dir: /srv/nemotron/itn-grammars
+      # true: spoken decimals stay words (grammar in keep_decimal_words/hi).
+      # Known problem with mixed output: issues/2026-12-16-decimals-in-translation.md
+      keep_decimal_words: true
       # Optional. If set, missing FAR files are exported before building.
       source_dir: ""
       python: python3

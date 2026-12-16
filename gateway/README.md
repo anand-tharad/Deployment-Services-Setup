@@ -39,6 +39,21 @@ python3 gateway/scripts/gateway_client.py --file sample.wav \
   --type nemotron-streaming --url ws://127.0.0.1:9416/v1/asr
 ```
 
+### Comparing two gateways
+
+`compare_gateways.py` streams every audio file in a folder to two gateways at real time, shortest first, and writes one text file. It shows each clip's finals side by side (`text`, `raw_text`, `translation`, `raw_translation`, same-ASR flag), followed by the raw `is_final` JSON for each gateway. The assessment ID is the file name. If a session ends without a final, its last partial is shown and marked. Clips that already have a final are skipped, so rerunning the command resumes. `--force` re-runs them, and `--report-only` rebuilds only the text file.
+
+```bash
+# The production gateway is reached through spark (only needed for 192.168.10.35).
+ssh -f -N -L 15020:192.168.10.35:5020 user1@spark-d341
+python gateway/scripts/compare_gateways.py /path/to/folder \
+  --a ws://spark-d341:9416/v1/asr --a-name spark --a-parallel 4 \
+  --b ws://127.0.0.1:15020/v1/asr --b-name prod --b-parallel 1
+# -> /path/to/folder/compare_spark_vs_prod/finals_spark_vs_prod.txt
+```
+
+Keep production at `--b-parallel 1`: its onnx translator can stall on long utterances, and then its gateway sends no final (asr/TODO.md).
+
 For manual gateway deployment with its upstreams already running, run
 `python3 generate_env.py` from the checkout root to derive the URLs
 in `gateway/docker/.env`, then run

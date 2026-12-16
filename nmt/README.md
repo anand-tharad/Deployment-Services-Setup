@@ -90,6 +90,53 @@ checkout root and then run
 The generated file sets `COMPOSE_PROFILES` from `translation.backend`
 and includes the mount settings for both profiles.
 
+## CTranslate2 chunking
+
+The model drops the end of long inputs. Spark clip `recording_51978_…05-33-01` (443 characters, one ASR sentence with commas only) lost everything after "diabetes", including the 2004 bypass. A 184-character final lost "no blood in the urine". So the ct2 server splits every final, and every preview (`CT2_CHUNK_PREVIEWS`, default on), before translating. The rules follow `test_IndicLLM_onnx_no_cache.py` (`split_into_chunks`):
+
+1. Split after every `।` `॥` `|`, and after `?` `!` `.` followed by a space. A `.` inside a number does not split.
+2. A sentence longer than `CHUNK_LONG_CHARS` (150) is split after है हैं था थी थे हूँ हूं, unless the next word continues the clause (कि की ना न क्या जो).
+3. A piece still longer than that is split before और लेकिन पर मगर परंतु किंतु.
+4. Pieces under `CHUNK_MIN_WORDS` (3) join the previous piece.
+5. Runs over `CHUNK_MAX_WORDS` (100) are cut at word boundaries.
+
+The chunks are translated as one batch. Each translated part is ended with a full stop, and an unmatched opening quote, which the model adds to short inputs, is removed.
+
+Measured on spark (ct2 int8, beam 5), with the chunks of one final sent together:
+
+| Final | Before | After |
+|---|---|---|
+| 443 chars | 1 chunk, 318 ms, output stopped at "diabetes" | 10 chunks, 182 ms, complete |
+| 184 chars | 1 chunk, 316 ms, "no blood" lost | 7 chunks, 100 ms, complete |
+| 195 chars | 1 chunk, 220 ms | 4 chunks, 182 ms |
+
+The wait is set by the longest chunk, so latency drops. Output tokens go up (118 vs 44 for the long clip) because nothing is cut off. With 8 sessions running at once, final translation took 84 to 229 ms. Settings: `CT2_CHUNK_LONG_CHARS`, `CT2_CHUNK_MIN_WORDS`, `CT2_CHUNK_MAX_WORDS` in `docker/docker-compose.yml`. Set `CT2_CHUNK_LONG_CHARS=0` to turn off the clause split.
+
+**Previews and the chunk cache.** Unchunked long previews lost their end the same way finals did, and took about 1.3 s. Previews are now chunked too. Each translated chunk is kept in an LRU cache (`CT2_CACHE_SIZE`, 4096 entries; key: source, target, beam, max tokens, text). A preview only translates the chunks that changed since the last one, and the final reuses them, since previews and finals decode identically (beam 5). Two sessions asking for the same chunk at once share one decode. Measured on spark: long-preview p50 went from 1275 ms to 189 ms, long finals from about 300 ms to about 2 ms (all chunks cached), with 3 to 5 times fewer model requests on long utterances and a 75% hit rate in a real session. `CT2_CACHE_SIZE=0` turns the cache off; `/stats` reports `cache_hit`, `cache_shared` and `cache_miss`.
+
+## English ITN (numbers in final translations)
+
+The translator writes numbers as words ("a fever of one hundred and two degrees"). Final translations go through a numbers-only English ITN (`english_itn.py`), so the client gets "a fever of 102 degrees". Previews are sent as the model wrote them, which keeps the ITN cost off the preview path. ASR runs with `asr.itn.keep_decimal_words: true`, so spoken decimals reach the translator as words ("टू पॉइंट वन"), and this step writes 2.1.
+
+What it converts, all from NeMo's English ITN (`nemo_text_processing` 1.1.0, cased input):
+
+| Class | Example |
+|---|---|
+| cardinal | twenty five thousand → 25000, seventy-two → 72 |
+| decimal | two point one → 2.1 |
+| money | one hundred rupees → ₹100 |
+| measure | seventy two kilograms → 72 kg (hour/minute/second units are left out, so durations stay written) |
+| date | nineteen ninety eight → 1998 (years 19xx/20xx only) |
+
+What it leaves alone, on purpose:
+- Time ("eight thirty"), BP readings ("one forty over ninety"): a tagging that would mix digits and number words in one number is rejected.
+- Ordinals ("first"), whitelist abbreviations ("doctor" → "dr."), emails/URLs ("at" → "@"), telephone numbers.
+- One to twelve standing alone ("two tablets"), and fractions ("two and a half"): NeMo's own behaviour.
+
+If no tagging passes, the original text is returned unchanged. On 500 real spark translations only numbers changed. Cost: p50 0.7 ms, max 14 ms per final.
+
+The grammar is compiled at image build time: the `itnbuild` stage of `docker/Dockerfile.ct2-gpu` (and `Dockerfile.ct2`) builds OpenFst 1.8.3 and pynini 2.1.6.post1 (no aarch64 wheel exists), then runs `english_itn/build_far.py`. Only the stripped FST libraries (15 MB), the pynini wheel and the FAR (2 MB) reach the runtime image; nemo_text_processing and its dependencies stay in the build stage. This stage takes about 10 minutes on a cold build and is cached after that. `TRANSLATE_ENGLISH_ITN=false` turns it off.
+
 ## Changes that affect other settings
 
 | Change | Also update or verify |

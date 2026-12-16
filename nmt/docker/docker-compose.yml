@@ -122,6 +122,16 @@ services:
       TRANSLATE_BACKEND_MAX_CONCURRENCY: ${CT2_BACKEND_MAX_CONCURRENCY:-32}
       TRANSLATE_CT2_FINAL_BEAM_SIZE: ${CT2_BEAM_SIZE:-5}
       TRANSLATE_CT2_PREVIEW_BEAM_SIZE: ${CT2_BEAM_SIZE:-5}
+      # Finals are split into sentences and clauses (ct2_server/chunking.py).
+      TRANSLATE_CT2_CHUNK_LONG_CHARS: ${CT2_CHUNK_LONG_CHARS:-150}
+      TRANSLATE_CT2_CHUNK_MIN_WORDS: ${CT2_CHUNK_MIN_WORDS:-3}
+      TRANSLATE_CT2_CHUNK_MAX_WORDS: ${CT2_CHUNK_MAX_WORDS:-100}
+      # Unchunked long previews lose the end of the text (see nmt/README.md).
+      TRANSLATE_CT2_CHUNK_PREVIEWS: ${CT2_CHUNK_PREVIEWS:-true}
+      # Translated chunks kept for reuse by later previews and the final; 0 = off.
+      TRANSLATE_CT2_CACHE_SIZE: ${CT2_CACHE_SIZE:-4096}
+      # Numbers-only English ITN on final translations (english_itn.py); grammar is in the image.
+      TRANSLATE_LANGUAGE_ENGLISH_ITN: ${TRANSLATE_ENGLISH_ITN:-true}
       TRANSLATE_POSTPROCESS_ENABLED: ${POSTPROCESS_ENABLED:-false}
       TRANSLATE_POSTPROCESS_POST_TRANSLATE_URL: ${POSTPROCESS_POST_TRANSLATE_URL:-http://host.docker.internal:5013/postprocess}
       TRANSLATE_POSTPROCESS_TIMEOUT_S: ${POSTPROCESS_TIMEOUT_S:-5.0}

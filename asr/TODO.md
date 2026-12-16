@@ -1,5 +1,14 @@
 # ASR TODO
 
+## PRODUCTION: final transcript lost when translation stalls (edgexpert-d029 :5020)
+Seen 2026-12-16 on clip `recording_51978_2026-12-16T05-33-01-341Z` (54 s, one long utterance), twice in a row (sessions `256c678a22e7` at 05:52 UTC, `484a7c2b5f8c` at 05:58 UTC).
+- nmt-onnx: three preview requests time out after 10 s each, then "live translation stalled (repeated_failures)". No final translation is produced.
+- The production gateway waits for the translation with no limit, so it never sends `is_final: true`. The client only sees the socket close: **the ASR final is lost too**. Its last partial had the full text.
+- Intermittent: the same text did translate in sessions `5d56611e247f` (05:33) and `32c21bf9f287` (05:57); that final took about 5 s.
+- Spark's release gateway already handles this: the final goes out after at most `GATEWAY_FINAL_TRANSLATION_TIMEOUT_S` (5 s) with an empty translation and `translation_status: "timeout"`. Spark translated this clip on ct2 without stalling.
+- [ ] Ship the release gateway (final-translation timeout) to production. Needs approval.
+- [ ] Find why onnx previews of long text time out on production (decode slots, preview length, queue). The ct2 backend may remove it.
+
 ## PRIORITY: body part swapped, and negation flipped
 
 The ASR writes the wrong body part (आँख→हाथ, पीठ→पेट, दांत→हाथ, कमर→कमान) and sometimes flips "है" to "नहीं है". Both change the clinical meaning.
@@ -100,6 +109,8 @@ The same mechanism as आँख→हाथ. At the first piece, a ready-made wo
 | 1795672551316-969512 | सीढ़ी, उतरने | सिर में / सिर्फ, सड़ने / सामने | v2 with 80–160 ms pad gets सीढ़ी … उतारने |
 | 1797307730128-849622 | सेबोरिक डर्मेटाइटिस (seborrheic dermatitis) | सेपोरिस जिसमें डाइटिस / डायट्री | 0 in training (no डर्मेटाइटिस in any spelling); सेबो→सेपो (प 0.55 vs ब 0.13), डर्म→जिसमें (18,799 in training). Correct phrase 17–23 nats below the output (`bp16`). Needs data or boosting; outputs vary, so no word-fix rule |
 | 1795672596027-636827 | कमर, सांस | कमान, गेस | see PRIORITY |
+| 20261215_115342_51891 | मायस्थेनिया ग्रेविस (myasthenia gravis) | माइस्तनिया ग्रवि से (RC6), माइस्तियां ग्रविता (RC3) | 0 in training, any spelling. स्थ P=0.008 vs स्त 0.61; not in beam-32. Correct phrase 4.9 below the output; माइस्तेनिया ग्रेविस scores best |
+| 20261216_123902_52020, 20261216_123912_52020 | हायटस हर्निया (hiatus hernia) | हाईटेस/हाईटेक हर्निया/सर्निया; हाइटस हाइट | 0 in training (हर्निया 9). Flips with the 160 ms pad (gap 0.64 unpadded, 2.98 padded). Word fixes added for the non-words (हाईटेस, हाइटस… → हायटस, सर्निया → हर्निया), but हाईटेक is a real word, and the translator renders हायटस alone as "hives": needs ASR and translation training data |
 | 1794800155383-694909 | खुजलाहट | v1 जुलाहट, v2 गुलाहट | "खुज" falls inside one 80 ms frame; v2 ज 0.26 vs blank 0.73. Only a 320 ms pad recovers it (16 in training). v2 also has करते हैं for करती है (ते 0.68 / ती 0.27), because the feminine subject was lost |
 | 1795675252975-296572 | साल | साद | pronunciation; साल has no whole piece |
 

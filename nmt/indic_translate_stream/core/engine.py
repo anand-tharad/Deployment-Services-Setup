@@ -50,7 +50,7 @@ from typing import Awaitable, Callable, Optional
 
 from ..backend.base import BackendError, TranslationBackend
 from ..config import Config
-from .. import postprocess
+from .. import english_itn, postprocess
 from . import events as ev
 from . import scheduler
 from . import tokens as tk
@@ -557,6 +557,11 @@ class TranslationEngine:
             is_final=False,
         )
 
+    def _final_output(self, text: str) -> str:
+        """English ITN, finals only (partials go out as the model wrote them)."""
+        language = self.config.language
+        return english_itn.load(language.english_itn_far)(text) if language.english_itn else text
+
     # -------------------------------------------------------- final path --
 
     async def _translate_final(self, utterance: UtteranceState) -> None:
@@ -614,7 +619,7 @@ class TranslationEngine:
                 result.elapsed_s,
             )
             final_translation = await postprocess.apply_post_translation(
-                result.text, display_source, self.config.postprocess
+                self._final_output(result.text), display_source, self.config.postprocess
             )
             utterance.final_translation = final_translation
             utterance.status.translation_completed = True

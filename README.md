@@ -98,6 +98,83 @@ release that supports `build.additional_contexts` for gateway, bridge, and NMT.
   require another image tag. For ASR's plain build, export it in the shell.
   ASR still detects the GPU architecture on the target host.
 
+## New server (setup_server.py)
+
+One command, run on the new server from a checkout of this repo:
+
+```bash
+git clone -b release-v2-20261216 <repo-url> ~/services/Deployment-Services-Setup
+cd ~/services/Deployment-Services-Setup
+
+python3 setup_server.py \
+    --asr-model  /data/FastConformer-Transducer-BPE-Prompt-Streaming-new-2.gguf \
+    --punct-dir  /data/hindi-punk \
+    --ct2-model  /data/ct2_int8_v20
+```
+
+It runs five steps and stops at the first one that fails, saying what to fix:
+
+1. **Host checks.** Docker, Compose 2.17+, the NVIDIA runtime, the driver's
+   CUDA version, free ports, disk space, write access to `--root`, and
+   whether GitHub, PyPI, nvcr.io and openfst.org are reachable.
+2. **Copy.** Models go under `--root` (default `/srv`) in the same layout as
+   spark-d341:
+   - `/srv/nemotron/models/<model>.gguf`
+   - `/srv/nemotron/models/hindi-punk/`
+   - `/srv/translation/<ct2 dir>`
+
+   Files already there with the same size are skipped, so a re-run after a
+   failure goes straight to where it stopped.
+3. **Check.** The copied model files are complete: GGUF header, Hindi-Punk
+   model and tokenizer, ct2 `model.bin` and `hf_tokenizer/`, Hindi FARs.
+4. **Config.** It writes `site-<hostname>.yaml` from `config.yaml`, using
+   this server's paths and ports.
+5. **Deploy.** `deploy.py --config site-<hostname>.yaml` builds, starts and
+   waits for gateway `/readyz`.
+
+Sources can be on another machine as `user@host:/path`. These are copied with
+rsync over ssh and resume after an interruption, so nothing has to be staged
+by hand first:
+
+```bash
+python3 setup_server.py \
+    --asr-model user1@spark-d341:/srv/nemotron/models/FastConformer-Transducer-BPE-Prompt-Streaming-new-2.gguf \
+    --punct-dir user1@spark-d341:/srv/nemotron/models/hindi-punk \
+    --ct2-model user1@spark-d341:/srv/translation/ct2_int8_v20
+```
+
+This needs passwordless ssh to that host (`ssh-copy-id user1@spark-d341`);
+the host checks test it.
+
+| Option | Use |
+| --- | --- |
+| `--dry-run` | host checks and the plan only; nothing is copied or written |
+| `--no-deploy` | copy files and write the config, then stop (`deploy.py --check` still runs) |
+| `--root DIR` | place models somewhere other than `/srv` |
+| `--move` | move local sources instead of copying (same disk: instant) |
+| `--backend onnx --onnx-model DIR --onnx-tokenizer DIR` | ONNX translation instead of ct2 |
+| `--backend vllm --vllm-model DIR` | vLLM translation |
+| `--ct2-device cpu` | ct2 on CPU (PyPI wheel image) |
+| `--ports 9413,9414,9415,9416` | host ports for asr, nmt, bridge, gateway |
+| `--cuda-version 12.8.1` | CUDA image tag when the driver is older than 13.0 |
+| `--grammars DIR` | Hindi ITN FARs from elsewhere (default: `asr/itn-grammars` in the checkout) |
+| `--no-keep-decimal-words` | Hindi ITN writes decimals as digits (default keeps words; English ITN writes the digits) |
+| `--no-punct`, `--no-itn`, `--no-bridge` | leave that part out |
+| `--no-build` | reuse images already built on this host |
+
+If `/srv` is not writable, the host check prints the command to fix it
+(`sudo mkdir -p /srv && sudo chown $USER /srv`). The script itself never
+uses sudo. Later changes: edit `site-<hostname>.yaml` and run
+`python3 deploy.py --config site-<hostname>.yaml`. Use `--no-build` when only
+runtime settings changed.
+
+After deployment, run the smoke test with a short Hindi WAV:
+
+```bash
+python3 -m pip install 'websockets>=13,<18'
+python3 tests/test_gateway.py --config site-<hostname>.yaml --wav sample.wav --end close
+```
+
 ## Build order
 
 ### One-command deployment

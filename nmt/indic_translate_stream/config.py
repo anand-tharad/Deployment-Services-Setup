@@ -264,6 +264,10 @@ class LanguageConfig:
 
     target: str = "eng_Latn"
     source: str = "hin_Deva"
+    # Numbers-only English ITN on final translations (english_itn.py), e.g. "two point
+    # one" -> "2.1". Needs the grammar built into the ct2 image. TRANSLATE_LANGUAGE_ENGLISH_ITN.
+    english_itn: bool = False
+    english_itn_far: str = "/app/english_itn/english_itn.far"
 
 
 # ----------------------------------------------------------- postprocess ----
@@ -537,6 +541,9 @@ class Config:
                 f"({self.orchestrator.combined_final_timeout_s}), or the bridge "
                 "closes the socket before the committed translation can be sent"
             )
+
+        if self.language.english_itn and not os.path.isfile(self.language.english_itn_far):
+            problems.append(f"language.english_itn is on but {self.language.english_itn_far} does not exist")
 
         from .prompt import resolve_language
 

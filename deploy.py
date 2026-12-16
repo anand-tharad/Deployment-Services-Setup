@@ -154,6 +154,12 @@ def configure(config, base, *, for_dotenv=False):
              "--output-dir", str(grammar_dir / "hi")],
             source,
         )
+    # Spoken decimals kept as words: a second grammar set under keep_decimal_words/hi.
+    keep_decimal_words = bool(itn.get("keep_decimal_words", False))
+    keep_dir = grammar_dir / "keep_decimal_words" / "hi"
+    if not for_dotenv and itn["enabled"] and keep_decimal_words and not all(
+            (keep_dir / name).is_file() for name in FAR_FILES):
+        raise ValueError(f"asr.itn.keep_decimal_words needs the FAR files in {keep_dir}")
     punctuation = asr["punctuation"]
     punct_model = punct_tokenizer = ""
     if punctuation["enabled"]:
@@ -174,6 +180,7 @@ def configure(config, base, *, for_dotenv=False):
             "LOG_DIR": str(path_at(base, asr["log_dir"])),
             "ITN_GRAMMARS_DIR": str(grammar_dir),
             "NEMOTRON_ITN_MODEL_DIR": "/itn-grammars" if itn["enabled"] else "",
+            "NEMOTRON_ITN_KEEP_DECIMAL_WORDS": flag(keep_decimal_words),
             "NEMO_SPEECH_TIME_ITN": flag(observability["time_itn"]),
             "NEMO_SPEECH_LOG_ITN": flag(observability["log_itn_text"]),
             "NEMOTRON_LOG_WS_PAYLOADS": flag(observability["log_payloads"]),

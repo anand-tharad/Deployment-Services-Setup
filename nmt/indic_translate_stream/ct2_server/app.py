@@ -32,7 +32,9 @@ Configuration is environment variables, read once at startup:
   TRANSLATE_CT2_MAX_QUEUE        queued requests before 503   (256)
   TRANSLATE_CT2_CHUNK_MAX_WORDS  finals: split at Hindi sentence ends, cut runs longer
                                  than this many words; 0 = off  (100)
-  TRANSLATE_CT2_CHUNK_MIN_WORDS  finals: merge shorter pieces into a neighbour  (4)
+  TRANSLATE_CT2_CHUNK_MIN_WORDS  finals: merge shorter pieces into a neighbour  (3)
+  TRANSLATE_CT2_CHUNK_PREVIEWS   chunk previews too         (true)
+  TRANSLATE_CT2_CACHE_SIZE       translated chunks kept for reuse; 0 = off  (4096)
   TRANSLATE_CT2_FINAL_BEAM_SIZE                               (5)
   TRANSLATE_CT2_PREVIEW_BEAM_SIZE  default: same as final
   TRANSLATE_CT2_REPETITION_PENALTY                            (1.15)
@@ -54,6 +56,7 @@ reported as ``input_truncated``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
 import sys
@@ -75,6 +78,7 @@ except ImportError:  # pragma: no cover - deployment-only path
 
 from .engine import Engine, EngineSettings
 from . import chunking
+from .cache import ChunkCache
 from .scheduler import Job, QueueFull, Scheduler, parse_lanes
 
 log = logging.getLogger("translate.ct2")
@@ -116,7 +120,11 @@ def load_settings() -> dict:
         "preview_beam_size": int(_env("PREVIEW_BEAM_SIZE", "") or _env("FINAL_BEAM_SIZE", "5")),
         "request_timeout_s": float(_env("REQUEST_TIMEOUT_S", "120")),
         "chunk_max_words": int(_env("CHUNK_MAX_WORDS", "100")),
-        "chunk_min_words": int(_env("CHUNK_MIN_WORDS", "4")),
+        "chunk_min_words": int(_env("CHUNK_MIN_WORDS", "3")),
+        # Sentences longer than this (chars) are split at clause ends; 0 disables.
+        "chunk_long_chars": int(_env("CHUNK_LONG_CHARS", "150")),
+        "chunk_previews": _env("CHUNK_PREVIEWS", "true").lower() in ("1", "true", "yes", "on"),
+        "cache_size": int(_env("CACHE_SIZE", "4096")),
     }
     problems = []
     if not model_dir or not os.path.isdir(model_dir):
@@ -178,6 +186,7 @@ class Server:
         self._tasks: list[asyncio.Task] = []
         self.stats = Counter()
         self.active_batches = 0
+        self.cache = ChunkCache(settings.get("cache_size", 0))
 
     async def start(self) -> None:
         for lane in self.settings["lanes"]:
@@ -240,9 +249,11 @@ class Server:
                                      input_truncated=False, queue_ms=0.0, inference_ms=0.0,
                                      batch_size=0, lane="").model_dump()
         pieces = [payload.text]
-        if not payload.preview and self.settings["chunk_max_words"] > 0:
+        chunk_this = not payload.preview or self.settings.get("chunk_previews", False)
+        if chunk_this and self.settings["chunk_max_words"] > 0:
             pieces = chunking.chunk(payload.text, max_words=self.settings["chunk_max_words"],
-                                    min_words=self.settings["chunk_min_words"])
+                                    min_words=self.settings["chunk_min_words"],
+                                    long_chars=self.settings["chunk_long_chars"])
         if len(pieces) > 1:
             self.stats["chunked"] += 1
         watch = request if len(pieces) == 1 else None  # one receive() reader per request
@@ -254,20 +265,39 @@ class Server:
                 task.cancel()
             raise
         return TranslateResponse(
-            text=chunking.join([outcome.text for outcome, _, _ in parts]),
-            prompt_tokens=sum(outcome.prompt_tokens for outcome, _, _ in parts),
-            completion_tokens=sum(outcome.completion_tokens for outcome, _, _ in parts),
-            truncated=any(outcome.truncated for outcome, _, _ in parts),
-            input_truncated=any(outcome.input_truncated for outcome, _, _ in parts),
-            queue_ms=round(max(started - received for _, _, started in parts) * 1000, 2),
-            inference_ms=round(max(outcome.finished_at - started for outcome, _, started in parts) * 1000, 2),
-            batch_size=max(getattr(job, "batch_size", 1) for _, job, _ in parts),
-            lane="+".join(dict.fromkeys(job.lane for _, job, _ in parts)),
+            text=chunking.join([outcome.text for outcome, _ in parts]),
+            prompt_tokens=sum(outcome.prompt_tokens for outcome, _ in parts),
+            completion_tokens=sum(outcome.completion_tokens for outcome, _ in parts),
+            truncated=any(outcome.truncated for outcome, _ in parts),
+            input_truncated=any(outcome.input_truncated for outcome, _ in parts),
+            queue_ms=round(max(started - received for _, (_, _, started) in parts) * 1000, 2),
+            inference_ms=round(max(outcome.finished_at - started for outcome, (_, _, started) in parts) * 1000, 2),
+            batch_size=max(size for _, (_, size, _) in parts),
+            lane="+".join(dict.fromkeys(lane for _, (lane, _, _) in parts)),
             chunks=len(parts),
         ).model_dump()
 
     async def _translate_one(self, payload: TranslateRequest, text: str, request: Optional[Request]):
-        """-> (outcome, job, batch start) for one chunk."""
+        """-> (outcome, (lane, batch size, batch start)) for one chunk, from the cache when possible."""
+        beam = max(1, payload.beam_size or (
+            self.settings["preview_beam_size"] if payload.preview else self.settings["final_beam_size"]))
+        key = (payload.src_lang, payload.tgt_lang, beam, payload.max_new_tokens, text)
+
+        async def compute():
+            outcome, job, started = await self._decode_one(payload, text, beam, request)
+            return outcome, (job.lane, getattr(job, "batch_size", 1), started)
+
+        outcome, source = await self.cache.run(key, compute)
+        if isinstance(source, str):  # "hit" or "shared"
+            self.stats[f"cache_{source}"] += 1
+            now = time.monotonic()
+            return dataclasses.replace(outcome, finished_at=now), (f"cache_{source}", 0, now)
+        if self.cache.size:
+            self.stats["cache_miss"] += 1
+        return outcome, source
+
+    async def _decode_one(self, payload: TranslateRequest, text: str, beam: int, request: Optional[Request]):
+        """-> (outcome, job, batch start): one chunk through the scheduler."""
         loop = asyncio.get_running_loop()
         received = time.monotonic()
         try:
@@ -275,9 +305,7 @@ class Server:
                 self._encode_pool, self.engine.encode, text, payload.src_lang, payload.tgt_lang)
         except KeyError as error:
             raise HTTPException(status_code=400, detail=f"unsupported language or token: {error}") from error
-        beam = payload.beam_size or (
-            self.settings["preview_beam_size"] if payload.preview else self.settings["final_beam_size"])
-        job = Job(text=text, preview=payload.preview, beam_size=max(1, beam),
+        job = Job(text=text, preview=payload.preview, beam_size=beam,
                   max_new_tokens=max(1, payload.max_new_tokens), tokens=tokens,
                   processor=processor, input_truncated=input_truncated,
                   future=loop.create_future(), loop=loop)
@@ -346,6 +374,8 @@ class Server:
             "queued": self.scheduler.depth(),
             "active_batches": self.active_batches,
             "lanes": self.scheduler.snapshot(),
+            "chunk_previews": self.settings.get("chunk_previews", False),
+            "cache": {"size": self.cache.size, "entries": len(self.cache)},
             "counters": dict(self.stats),
             "model_load_s": round(self.engine.load_seconds, 2),
         }

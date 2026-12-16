@@ -32,7 +32,7 @@ class FakeTokenizer:
     eos_token = EOS
 
     def __init__(self):
-        words = [f"w{i}" for i in range(400)] + ["POISON", "hin_Deva", "eng_Latn"]
+        words = [f"w{i}" for i in range(400)] + ["POISON", "hin_Deva", "eng_Latn", "।"]
         self.src_encoder = {EOS: 2, **{w: i + 10 for i, w in enumerate(words)}}
         self.tgt_encoder = {EOS: 2, **{w.upper(): i + 10 for i, w in enumerate(words)}}
         self._tgt_ids = {v: k for k, v in self.tgt_encoder.items()}
@@ -279,6 +279,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             "lanes": [LaneSpec("short", 8, 1), LaneSpec("long", 256, 1)],
             "max_batch_size": 8, "max_wait_s": 0.005, "max_queue": 64,
             "final_beam_size": 5, "preview_beam_size": 5, "request_timeout_s": 5,
+            "chunk_max_words": 100, "chunk_min_words": 3, "chunk_long_chars": 150,
         }
         self.server = server_module.Server(self.settings, make_engine(step_s=0.002))
         await self.server.start()
@@ -339,6 +340,54 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as caught:
             await self.server.translate(self.request("notaword"), None)
         self.assertEqual(caught.exception.status_code, 400)
+
+
+class CacheTest(ServerTest):
+    """Chunked previews and the chunk cache."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.server.settings = {**self.settings, "chunk_previews": True}
+        self.server.cache = self.module.ChunkCache(64)
+
+    def calls(self):
+        return len(self.server.engine.translator.calls)
+
+    async def test_repeat_is_served_from_cache_for_preview_and_final(self):
+        first = await self.server.translate(self.request(text(5), preview=True), None)
+        before = self.calls()
+        again = await self.server.translate(self.request(text(5), preview=True), None)
+        final = await self.server.translate(self.request(text(5)), None)
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(again["text"], first["text"])
+        self.assertEqual(final["text"], first["text"])
+        self.assertEqual(final["lane"], "cache_hit")
+        self.assertEqual(self.server.stats["cache_hit"], 2)
+
+    async def test_growing_preview_only_translates_the_new_sentence(self):
+        done = text(5) + " ।"
+        await self.server.translate(self.request(done + " " + text(4, 50), preview=True), None)
+        before = self.calls()
+        result = await self.server.translate(self.request(done + " " + text(6, 50), preview=True), None)
+        self.assertEqual(result["chunks"], 2)
+        self.assertEqual(self.server.stats["cache_hit"], 1)
+        self.assertEqual(self.calls() - before, 1)
+        self.assertIn("W55", result["text"])
+
+    async def test_concurrent_identical_chunks_decode_once(self):
+        results = await asyncio.gather(*(self.server.translate(self.request(text(6, 100), preview=True), None)
+                                         for _ in range(5)))
+        self.assertEqual({r["text"] for r in results}, {" ".join(f"W{i}" for i in range(100, 106))})
+        self.assertEqual(self.server.stats["cache_miss"], 1)
+        self.assertEqual(self.server.stats["cache_shared"], 4)
+
+    async def test_failed_chunk_is_not_cached(self):
+        from fastapi import HTTPException
+
+        for _ in range(2):
+            with self.assertRaises(HTTPException):
+                await self.server.translate(self.request("w1 POISON"), None)
+        self.assertEqual(self.server.stats["cache_hit"], 0)
 
 
 if __name__ == "__main__":

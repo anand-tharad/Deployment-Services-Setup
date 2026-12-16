@@ -38,6 +38,14 @@ from rc6_client import Rc6Client, Rc6Unavailable
 
 log = logging.getLogger("orchestrator.pipeline")
 
+
+def _itn_model_dir() -> str:
+    # Same grammar choice as entrypoint.sh, so RC3 retries also keep spoken decimals.
+    base = os.environ.get("NEMOTRON_ITN_MODEL_DIR", "")
+    if base and os.environ.get("NEMOTRON_ITN_KEEP_DECIMAL_WORDS", "0") == "1":
+        return os.path.join(base, "keep_decimal_words")
+    return base
+
 SOURCE_RC3_BP0 = "rc3_bp0"
 SOURCE_RC3_BP1 = "rc3_bp1"
 SOURCE_RC6 = "rc6_bp0"
@@ -116,7 +124,7 @@ class Pipeline:
             endpointing=False,  # one final per upload; this is a batch endpoint
             legacy_first_chunk=config.rc3.legacy_first_chunk,
             state_arena_slots=config.rc3.state_arena_slots,
-            itn_model_dir=os.environ.get("NEMOTRON_ITN_MODEL_DIR", ""),
+            itn_model_dir=_itn_model_dir(),
         )
         log.info("RC3 ready in %.2fs (lazy mmap; first decode builds graphs)",
                  time.monotonic() - started)

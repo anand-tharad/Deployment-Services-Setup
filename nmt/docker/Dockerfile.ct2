@@ -30,6 +30,34 @@
 # separate stage, not this file.
 
 ARG BASE_IMAGE=ubuntu:24.04
+
+# ---------------------------------------------------------------------------
+# English ITN build stage: OpenFst + pynini (no aarch64 wheel on PyPI), then
+# english_itn/build_far.py compiles the numbers-only grammar. Only the FST
+# libraries, the pynini wheel and the FAR reach the runtime image.
+# ---------------------------------------------------------------------------
+FROM ubuntu:24.04 AS itnbuild
+ARG OPENFST_VERSION=1.8.3
+ARG PYNINI_VERSION=2.1.6.post1
+ARG NEMO_TN_VERSION=1.1.0
+ARG JOBS=12
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential curl ca-certificates python3-dev python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://www.openfst.org/twiki/pub/FST/FstDownload/openfst-${OPENFST_VERSION}.tar.gz | tar -xz -C /tmp \
+    && cd /tmp/openfst-${OPENFST_VERSION} \
+    && ./configure --prefix=/opt/fst --enable-grm --disable-static \
+    && make -j${JOBS} && make install && rm -rf /tmp/openfst-${OPENFST_VERSION} \
+    && rm -rf /opt/fst/bin && find /opt/fst/lib -name '*.la' -delete \
+    && find /opt/fst/lib -name '*.so*' -type f -exec strip --strip-unneeded {} +
+ENV CPATH=/opt/fst/include LIBRARY_PATH=/opt/fst/lib LD_LIBRARY_PATH=/opt/fst/lib
+RUN python3 -m venv /venv && /venv/bin/pip install -q Cython wheel setuptools \
+    && /venv/bin/pip wheel -q --no-deps --no-build-isolation -w /wheels "pynini==${PYNINI_VERSION}" \
+    && /venv/bin/pip install -q --find-links /wheels "pynini==${PYNINI_VERSION}" "nemo_text_processing==${NEMO_TN_VERSION}"
+COPY english_itn/build_far.py /tmp/build_far.py
+RUN mkdir -p /out && /venv/bin/python /tmp/build_far.py /out/english_itn.far
+
 FROM ${BASE_IMAGE}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -47,6 +75,14 @@ RUN pip3 install --no-cache-dir --break-system-packages \
         "transformers==4.41.2" \
         indictranstoolkit \
         sentencepiece
+
+# English ITN (finals only, english_itn.py): FST libraries, pynini, grammar.
+COPY --from=itnbuild /opt/fst/lib/ /opt/fst/lib/
+COPY --from=itnbuild /wheels/ /tmp/itnwheels/
+COPY --from=itnbuild /out/english_itn.far /app/english_itn/english_itn.far
+RUN pip3 install --no-cache-dir --break-system-packages --no-deps /tmp/itnwheels/pynini-*.whl \
+    && rm -rf /tmp/itnwheels \
+    && echo /opt/fst/lib > /etc/ld.so.conf.d/openfst.conf && ldconfig
 
 WORKDIR /app
 COPY indic_translate_stream/ /app/indic_translate_stream/
