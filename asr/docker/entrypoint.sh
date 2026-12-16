@@ -64,48 +64,96 @@ if [[ -n "${NEMOTRON_ITN_MODEL_DIR:-}" ]]; then
         log "FATAL: ITN grammar directory does not exist: ${NEMOTRON_ITN_MODEL_DIR}"
         exit 1
     fi
-    itn_args+=( "--asr.postproc.itn_model_dir=${NEMOTRON_ITN_MODEL_DIR}" )
+    # ITN runs on the postproc workers, each borrowing one of the pooled normalizers.
+    # One per stream an instance serves, so no stream's ITN waits for another's.
+    itn_workers="${NEMOTRON_ITN_WORKERS:-10}"
+    export NEMO_SPEECH_ITN_INSTANCES="${itn_workers}"
+    # A per-language root loads its grammar on the first final (all pooled copies at
+    # once: ~2.5 s for 10). Pointing at the server language's dir loads it at startup.
+    itn_dir="${NEMOTRON_ITN_MODEL_DIR}"
+    lang_dir="${itn_dir}/${NEMOTRON_SERVER_LANGUAGE%%-*}"
+    if [[ ! -f "${itn_dir}/tokenize_and_classify.far" && -f "${lang_dir}/tokenize_and_classify.far" ]]; then
+        itn_dir="${lang_dir}"
+    fi
+    itn_args+=( "--asr.postproc.itn_model_dir=${itn_dir}"
+                "--asr.postproc.cpu_workers=${itn_workers}" )
 fi
 
 log "starting RC6 on ${RC6_PORT} (right_context=6, model=${NEMOTRON_RC3_MODEL_PATH})"
-NEMO_SPEECH_ITN_LOG_SOURCE=rc6 "${NEMO_SPEECH_CLI}" serve \
-    --asr.model.path="${NEMOTRON_RC3_MODEL_PATH}" \
-    --asr.backend.gpu=0 \
-    --asr.batching.enabled=true \
-    --asr.decoder.blank_penalty=0.0 \
-    --asr.endpointing.enable=false \
-    --asr.streaming.rnnt_right_context=6 \
-    "${itn_args[@]}" \
-    --http.host=127.0.0.1 \
-    --http.port="${RC6_PORT}" &
-pids+=($!)
+# Every realtime ASR stream holds one HTTP worker for its whole life, so the
+# worker count is the number of concurrent streams RC6 accepts; the next one
+# waits in the handshake until the orchestrator gives up (10 s). The default
+# is 4. It must be set as --http.threads: once any --http.* option is given,
+# the plain --threads flag is silently ignored (verified on spark-d341,
+# 2026-12-10: --threads=10 still capped at 4, --http.threads=10 accepted 10).
+#
+# Batching is OFF: with it on, concurrent streams change each other's
+# transcripts, opening words included. Verified on spark-d341, 2026-12-10:
+# the same clip streamed 2/4/8 times at once came back as "नई पश्चिमी नाने ..."
+# instead of "नई बस नींद ..." in most copies with batching, and identical and
+# correct in 8/8 without. Unbatched, 10 concurrent 32.7 s streams still finish
+# in real time on the GB10, so batching buys nothing here.
+#
+# Several RC6 instances (NEMOTRON_RC6_INSTANCES, on consecutive ports from
+# RC6_PORT): one nemo-speech process decodes its streams one after another, so
+# streams-per-process sets the latency, not GPU load. Measured on spark-d341
+# (GB10), 2026-12-10, final p95 after audio end: 10 streams on 1 process 0.11 s,
+# 20 on 1 process 1.59 s, 20 over 2 processes 0.22 s, 30 over 2 processes 0.34 s.
+# The orchestrator sends each stream to the least-loaded instance.
+RC6_INSTANCES="${NEMOTRON_RC6_INSTANCES:-2}"
+rc6_urls=()
+for i in $(seq 0 $((RC6_INSTANCES - 1))); do
+    port=$((RC6_PORT + i))
+    log "starting RC6 instance $((i + 1))/${RC6_INSTANCES} on ${port}"
+    # Partials get ITN too (incremental, see docker/nemo-overlay.md); finals reuse its cache.
+    NEMO_SPEECH_ITN_PARTIALS="${NEMOTRON_ITN_PARTIALS:-1}" NEMO_SPEECH_ITN_LOG_SOURCE=rc6 \
+        "${NEMO_SPEECH_CLI}" serve \
+        --asr.model.path="${NEMOTRON_RC3_MODEL_PATH}" \
+        --asr.backend.gpu=0 \
+        --asr.batching.enabled="${NEMOTRON_RC6_BATCHING:-false}" \
+        --asr.decoder.blank_penalty=0.0 \
+        --asr.endpointing.enable=false \
+        --asr.streaming.rnnt_right_context=6 \
+        "${itn_args[@]}" \
+        --http.threads="${NEMOTRON_RC6_THREADS:-100}" \
+        --http.host=127.0.0.1 \
+        --http.port="${port}" &
+    pids+=($!)
+    rc6_urls+=("ws://127.0.0.1:${port}/v1/audio/transcriptions/realtime")
+done
 
-log "waiting for RC6 to answer /ready"
-for _ in $(seq 1 "${READY_TIMEOUT}"); do
-    if curl -fsS -m 2 "http://127.0.0.1:${RC6_PORT}/ready" >/dev/null 2>&1; then
-        log "RC6 ready"
-        break
-    fi
-    if ! kill -0 "${pids[0]}" 2>/dev/null; then
-        log "FATAL: RC6 exited during startup"
+for i in $(seq 0 $((RC6_INSTANCES - 1))); do
+    port=$((RC6_PORT + i))
+    log "waiting for RC6 on ${port} to answer /ready"
+    for _ in $(seq 1 "${READY_TIMEOUT}"); do
+        if curl -fsS -m 2 "http://127.0.0.1:${port}/ready" >/dev/null 2>&1; then
+            log "RC6 on ${port} ready"
+            break
+        fi
+        if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+            log "FATAL: RC6 on ${port} exited during startup"
+            exit 1
+        fi
+        sleep 1
+    done
+    if ! curl -fsS -m 2 "http://127.0.0.1:${port}/ready" >/dev/null 2>&1; then
+        log "FATAL: RC6 on ${port} did not become ready within ${READY_TIMEOUT}s"
         exit 1
     fi
-    sleep 1
 done
-if ! curl -fsS -m 2 "http://127.0.0.1:${RC6_PORT}/ready" >/dev/null 2>&1; then
-    log "FATAL: RC6 did not become ready within ${READY_TIMEOUT}s"
-    exit 1
-fi
 
 # The orchestrator reaches RC6 over this container's own loopback now -- RC6
 # is no longer an out-of-container dependency, so this is NOT
 # host.docker.internal the way an earlier version of this image had it.
-export NEMOTRON_RC6_URL="${NEMOTRON_RC6_URL:-ws://127.0.0.1:${RC6_PORT}/v1/audio/transcriptions/realtime}"
+# Comma-separated: one URL per instance.
+default_rc6_url=$(IFS=,; echo "${rc6_urls[*]}")
+export NEMOTRON_RC6_URL="${NEMOTRON_RC6_URL:-${default_rc6_url}}"
 
 log "starting orchestrator on ${ORCH_PORT} (language ${NEMOTRON_SERVER_LANGUAGE:-hi-IN})"
 cd /app/orchestrator
 NEMO_SPEECH_ITN_LOG_SOURCE=rc3 python3 app.py &
-pids+=($!)
+orch_pid=$!
+pids+=("${orch_pid}")
 
 log "waiting for the orchestrator to answer /ready"
 for _ in $(seq 1 "${READY_TIMEOUT}"); do
@@ -113,7 +161,7 @@ for _ in $(seq 1 "${READY_TIMEOUT}"); do
         log "orchestrator ready"
         break
     fi
-    if ! kill -0 "${pids[1]}" 2>/dev/null; then
+    if ! kill -0 "${orch_pid}" 2>/dev/null; then
         log "FATAL: the orchestrator exited during startup"
         exit 1
     fi
@@ -124,7 +172,7 @@ if ! curl -fsS -m 2 "http://127.0.0.1:${ORCH_PORT}/ready" >/dev/null 2>&1; then
     exit 1
 fi
 
-log "both ready: RC6 on ${RC6_PORT} (internal), orchestrator on ${ORCH_PORT}"
+log "all ready: ${RC6_INSTANCES} RC6 instance(s) from ${RC6_PORT} (internal), orchestrator on ${ORCH_PORT}"
 
 # Return as soon as EITHER exits. `|| status=$?`, not a bare `wait -n`: under
 # `set -e` a non-zero return would otherwise terminate the script before the

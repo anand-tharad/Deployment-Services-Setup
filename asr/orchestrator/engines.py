@@ -166,14 +166,30 @@ class Rc6Turn:
         self.timeout_s = timeout_s
         self.request_id = request_id
         self._live = None
+        self._acquired = None
         self._buffer = bytearray()
         self._partial = ""
+        self.partial_no_itn: Optional[str] = None
 
     async def open(self) -> None:
         if self.mode == STREAM:
+            # One RC6 instance per turn, the least loaded when the turn starts;
+            # released in close(). self.url may list several instances.
+            acquire = getattr(self.client, "acquire_url", None)
+            self._acquired = acquire() if acquire else None
+            url = self._acquired or self.url
             self._live = Rc6LiveStream(
-                self.url, self.sample_rate, self.language, self.frame_ms, request_id=self.request_id)
-            await self._live.open()
+                url, self.sample_rate, self.language, self.frame_ms, request_id=self.request_id)
+            try:
+                await self._live.open()
+            except BaseException:
+                self._release()
+                raise
+
+    def _release(self) -> None:
+        url, self._acquired = getattr(self, "_acquired", None), None
+        if url is not None:
+            self.client.release_url(url)
 
     async def push(self, pcm16: bytes) -> Optional[str]:
         if self.mode == BATCH:
@@ -183,6 +199,7 @@ class Rc6Turn:
         for event in await self._live.push(pcm16):
             if not event.is_final:
                 self._partial = event.text
+                self.partial_no_itn = event.text_no_itn
                 changed = event.text
         return changed
 
@@ -209,8 +226,11 @@ class Rc6Turn:
         return result
 
     async def close(self) -> None:
-        if self._live is not None:
-            await self._live.close()
+        try:
+            if self._live is not None:
+                await self._live.close()
+        finally:
+            self._release()
             self._live = None
 
     def buffered(self) -> bytes:

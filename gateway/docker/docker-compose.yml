@@ -16,6 +16,7 @@ services:
     environment:
       TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
       GATEWAY_TARGET_LANGUAGE: ${GATEWAY_TARGET_LANGUAGE:-eng_Latn}
+      GATEWAY_MAX_ACTIVE_SESSIONS: ${GATEWAY_MAX_ACTIVE_SESSIONS:-0}
       NEMOTRON_WS_URL: ${NEMOTRON_WS_URL:-ws://host.docker.internal:9413/v1/realtime}
       TRANSLATE_WS_URL: ${TRANSLATE_WS_URL:-ws://host.docker.internal:9414/v1/translation}
       TRANSLATE_HTTP_URL: ${TRANSLATE_HTTP_URL:-http://host.docker.internal:9414/v1/translate}

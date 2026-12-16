@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The CTranslate2 model server (the fine-tuned IndicTrans2 checkpoint,
+# converted with anand_exp/convert_it2_ct2.py) AND the translation service, in
+# one container -- the same shape as Dockerfile.onnx, see that file for why.
+#
+#   docker build -f docker/Dockerfile.ct2 -t nmt-ct2:latest ..
+#   docker run --rm -p 8100:8100 \
+#       -v /path/to/ct2_int8_v20:/models/ct2:ro \
+#       -e TRANSLATE_CT2_MODEL_DIR=/models/ct2 \
+#       nmt-ct2:latest
+#
+# The converted model directory carries its own tokenizer (hf_tokenizer/), so
+# it is the only mount needed.
+#
+# ---------------------------------------------------------------------------
+# CPU now, GPU later
+# ---------------------------------------------------------------------------
+#
+# The PyPI ctranslate2 wheel is CPU-only on aarch64 (the DGX Spark / GB10), so
+# this image defaults to a plain Ubuntu base and TRANSLATE_CT2_DEVICE=cpu. On
+# x86_64 (e.g. the H200 production box) the same PyPI wheel includes CUDA 12
+# support: build with a CUDA 12 + cuDNN 9 runtime base and set
+# TRANSLATE_CT2_DEVICE=cuda, plus a GPU reservation for the container:
+#
+#   docker build -f docker/Dockerfile.ct2 \
+#       --build-arg BASE_IMAGE=nvcr.io/nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 ..
+#
+# A GPU build for aarch64 needs CTranslate2 compiled from source; that is a
+# separate stage, not this file.
+
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev build-essential curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# transformers is pinned for the same reason as Dockerfile.onnx: the
+# checkpoint's trust_remote_code tokenizer needs transformers.onnx and the
+# tokenizer internals removed in later releases. ctranslate2 is pinned to the
+# version the model was converted and parity-checked with.
+COPY requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages \
+        -r /tmp/requirements.txt \
+        "ctranslate2==4.9.2" \
+        "transformers==4.41.2" \
+        indictranstoolkit \
+        sentencepiece
+
+WORKDIR /app
+COPY indic_translate_stream/ /app/indic_translate_stream/
+COPY --from=observability asr_observability.py /app/asr_observability.py
+COPY docker/entrypoint-model.sh /app/docker-entrypoint.sh
+
+RUN if ! id -u 1000 >/dev/null 2>&1; then \
+        useradd --uid 1000 --create-home --shell /bin/bash nmt; \
+    fi \
+    && mkdir -p /app/logs /models \
+    && chown -R 1000:1000 /app /models \
+    && chmod +x /app/docker-entrypoint.sh
+
+ENV MODEL_KIND=ct2 \
+    MODEL_PORT=8092 \
+    TRANSLATE_SERVICE_PORT=8100 \
+    TRANSLATE_SERVICE_HOST=0.0.0.0 \
+    TRANSLATE_CT2_DEVICE=cpu \
+    PYTHONUNBUFFERED=1
+
+USER 1000:1000
+WORKDIR /app
+
+EXPOSE 8100
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${TRANSLATE_SERVICE_PORT}/health" || exit 1
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

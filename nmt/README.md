@@ -59,6 +59,14 @@ is independent of this setting.
 
 - With caching enabled, the ONNX server loads `encoder_model.onnx`,
   `decoder_model.onnx`, and `decoder_with_past_model.onnx`.
+- The ONNX worker defaults to one decode slot across sessions. Set
+  `translation.onnx_decode_slots` in the master YAML to test parallel decoding.
+  It admits up
+  to two finals ahead of a waiting preview, then gives the oldest preview a
+  turn. Requests within each class are served in arrival order.
+  Disconnected requests leave the queue or stop between
+  decode steps. The `onnx.decode.start` and `onnx.decode.end` events report
+  queue and decode times with the request ID.
 - With caching disabled, it loads only `encoder_model.onnx` and
   `decoder_model.onnx`. Each step re-runs the full generated prefix and
   fetches logits. Keep any external ONNX data files that those graphs use.

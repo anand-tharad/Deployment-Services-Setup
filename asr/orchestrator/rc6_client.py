@@ -32,6 +32,15 @@ try:
 except ImportError:  # surfaced at startup, not mid-request
     websockets = None
 
+# No client keepalive pings on the RC6 socket. websockets pings every 20 s and
+# closes the connection if the pong takes longer than 20 s; an RC6 server that
+# is busy (many concurrent streams) answers late, so the default turned "slow"
+# into "stream dropped". Verified on spark-d341, 2026-12-10: 40 concurrent
+# streams lost 6 to ConnectionClosedError with pings, none without. RC6 runs
+# on localhost; a dead server still surfaces as a closed socket, and every
+# wait on it is already bounded by its own timeout.
+NO_KEEPALIVE_PING = None
+
 
 class Rc6Unavailable(RuntimeError):
     """RC6 could not be reached, or the breaker is open. Not a client error."""
@@ -123,7 +132,7 @@ class Rc6LiveStream:
     async def open(self) -> None:
         if websockets is None:
             raise Rc6Unavailable("the websockets package is not installed")
-        kwargs = {"max_size": None}
+        kwargs = {"max_size": None, "ping_interval": NO_KEEPALIVE_PING}
         # The header keyword was renamed across websockets releases.
         try:
             params = inspect.signature(websockets.connect).parameters
@@ -158,9 +167,16 @@ class Rc6LiveStream:
                 event = json.loads(raw)
                 kind = event.get("type", "")
                 if kind.endswith(".delta"):
-                    # Deltas are incremental, not snapshots.
-                    self._partial += event.get("delta", "")
-                    self._events.put_nowait(Rc6Event(False, self._partial))
+                    # Deltas are incremental; with partial ITN the event also carries
+                    # full snapshots (transcript = ITN, transcript_no_itn = spoken).
+                    spoken = event.get("transcript_no_itn")
+                    if isinstance(spoken, str):
+                        self._partial = spoken
+                        written = event.get("transcript") or spoken
+                    else:
+                        self._partial += event.get("delta", "")
+                        written = self._partial
+                    self._events.put_nowait(Rc6Event(False, written, self._partial))
                 elif kind.endswith(".completed"):
                     self._partial = ""
                     self._events.put_nowait(
@@ -231,9 +247,30 @@ class Rc6Client:
             threshold=config.breaker_threshold, cooldown_s=config.breaker_cooldown_s
         )
         self._slots = asyncio.Semaphore(max(1, config.max_concurrency))
+        # config.url may list several RC6 instances, comma-separated. A
+        # nemo-speech process decodes its streams one after another, so its
+        # latency rises with streams-per-process long before the GPU is busy
+        # (spark-d341, 2026-12-10: 20 streams on one process p95 1.59 s, the
+        # same 20 split over two processes p95 0.22 s). Each new stream goes
+        # to the instance with the fewest active streams.
+        self.urls = [u.strip() for u in config.url.split(",") if u.strip()] or [config.url]
+        self._active = {url: 0 for url in self.urls}
 
-    def _url(self) -> str:
-        url = self.config.url
+    def acquire_url(self) -> str:
+        """Pick the least-loaded instance and count a stream against it."""
+        url = min(self.urls, key=lambda u: self._active[u])
+        self._active[url] += 1
+        return url
+
+    def release_url(self, url: str) -> None:
+        if self._active.get(url, 0) > 0:
+            self._active[url] -= 1
+
+    def active_streams(self) -> dict:
+        return dict(self._active)
+
+    def _url(self, url: Optional[str] = None) -> str:
+        url = url or self.urls[0]
         if url.startswith("https://"):
             url = "wss://" + url[len("https://"):]
         elif url.startswith("http://"):
@@ -258,10 +295,14 @@ class Rc6Client:
         started = time.monotonic()
         try:
             async with self._slots:
-                text, finals, text_no_itn = await asyncio.wait_for(
-                    self._run(pcm16, sample_rate, language, request_id),
-                    timeout=self.config.timeout_s,
-                )
+                url = self.acquire_url()
+                try:
+                    text, finals, text_no_itn = await asyncio.wait_for(
+                        self._run(pcm16, sample_rate, language, request_id, url),
+                        timeout=self.config.timeout_s,
+                    )
+                finally:
+                    self.release_url(url)
         except asyncio.TimeoutError:
             self.breaker.record_failure()
             raise Rc6Unavailable("RC6 timed out after %.1fs" % self.config.timeout_s)
@@ -276,13 +317,13 @@ class Rc6Client:
         return Rc6Result(text=text, elapsed_s=time.monotonic() - started, finals=finals,
                          text_no_itn=text_no_itn)
 
-    async def _run(self, pcm16, sample_rate, language, request_id):
+    async def _run(self, pcm16, sample_rate, language, request_id, url=None):
         frame_bytes = max(2, (sample_rate * self.config.frame_ms // 1000) * 2)
         finals: List[str] = []
         finals_no_itn: List[Optional[str]] = []
         partial = ""
 
-        async with websockets.connect(self._url(), max_size=None) as socket:
+        async with websockets.connect(self._url(url), max_size=None, ping_interval=NO_KEEPALIVE_PING) as socket:
             await socket.send(json.dumps({
                 "type": "session.update",
                 "session": {

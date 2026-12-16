@@ -421,7 +421,7 @@ class Config:
         p.add_argument("--port", type=int)
         p.add_argument("--backend-url")
         p.add_argument("--backend-model")
-        p.add_argument("--backend-kind", choices=("vllm", "onnx", "fake"))
+        p.add_argument("--backend-kind", choices=("vllm", "onnx", "ct2", "fake"))
         p.add_argument("--asr-url")
         p.add_argument("--translation-url")
         p.add_argument("--log-level")
@@ -461,8 +461,8 @@ class Config:
                 "orchestrator.output_mode must be events, combined or both, "
                 f"got {self.orchestrator.output_mode!r}"
             )
-        if self.backend.kind not in ("vllm", "onnx", "fake"):
-            problems.append(f"backend.kind must be vllm, onnx or fake, got {self.backend.kind!r}")
+        if self.backend.kind not in ("vllm", "onnx", "ct2", "fake"):
+            problems.append(f"backend.kind must be vllm, onnx, ct2 or fake, got {self.backend.kind!r}")
         if self.partial.min_tokens < 1:
             problems.append("partial.min_tokens must be >= 1")
         if self.partial.max_in_flight < 1:

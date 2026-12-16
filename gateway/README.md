@@ -54,3 +54,7 @@ in `gateway/docker/.env`, then run
 | Session input language | Clients supply `lang` in `session.start`. Use a language supported by ASR and by the deployed translation backend. |
 | Alternate batch backend | Configure the gateway process's `BODHAN_ENABLED`/`BODHAN_URL` or `HI_ENABLED`/`HI_ASR_URL` before selecting it from a client. Pass additional runtime variables to the gateway container explicitly when using Compose. |
 | Payload logging | Enable `observability.log_payloads` in master YAML to see events across services. A gateway-only toggle shows only gateway-side traffic. See [observability](../common/README.md). |
+Set `gateway.max_active_sessions` in the master YAML to cap active
+`/v1/asr` sessions per gateway process. The default is `0` (uncapped).
+At capacity the gateway sends an error with code `server_busy` and closes
+with WebSocket code `1013`. Direct backend connections bypass this limit.

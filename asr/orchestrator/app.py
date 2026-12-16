@@ -331,6 +331,9 @@ async def realtime(socket: WebSocket):
                 live.word_timestamps = bool(body.get("word_timestamps", live.word_timestamps))
                 if "retry_blank_penalty" in body:
                     live.retry_blank_penalty = float(body["retry_blank_penalty"])
+                for field in ("pad_start_ms", "pad_end_ms"):
+                    if field in body:
+                        setattr(live, field, max(0, min(1000, int(body[field]))))
                 session = LiveSession(pipeline.recognizer, pipeline.rc6, live, emit, request_id=request_id)
                 await session.start()
             elif kind in ("commit", "input_audio_buffer.commit"):
@@ -378,6 +381,7 @@ def main() -> int:
         port=config.server.port,
         log_config=None,       # keep our structured logging
         access_log=False,      # the per-request line above is richer
+        ws_ping_interval=100, ws_ping_timeout=100,  # long silences must not drop the socket
     )
     return 0
 

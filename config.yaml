@@ -9,52 +9,77 @@ x-deployment:
   wait_timeout_s: 1500
 
   observability:
-    log_payloads: false
-    time_itn: false
-    log_itn_text: false
+    log_payloads: true
+    time_itn: true
+    log_itn_text: true
 
   asr:
     port: 9413
     language: hi-IN
     model_dir: /srv/nemotron/models
-    model: nemotron-hi.gguf
+    model: FastConformer-Transducer-BPE-Prompt-Streaming-new-2.gguf
     nemo_speech_repo: https://github.com/anand-tharad/NeMo-Speech.cpp.git
     nemo_speech_ref: feat/per-request-blank-penalty
     log_dir: asr/docker/logs
     itn:
-      enabled: false
-      grammar_dir: asr/docker/itn-grammars
+      enabled: true
+      # FARs deployed on spark-d341 (asr/itn-grammars/README.md).
+      grammar_dir: asr/itn-grammars
       # Optional. If set, missing FAR files are exported before building.
       source_dir: ""
       python: python3
     punctuation:
-      enabled: false
+      enabled: true
       # Relative to asr.model_dir, alongside the matching tokenizer.json.
       model: hindi-punk/model_ort_fp16.onnx
       tokenizer: ""
 
   translation:
     port: 9414
-    backend: onnx
+    backend: ct2
     # false re-runs the full decoder prefix and does not load the with-past graph.
     onnx_use_kv_cache: true
+    onnx_decode_slots: 1
     onnx_model_dir: /srv/translation/onnx
     onnx_tokenizer_dir: /srv/translation/tokenizer
     vllm_model_dir: /srv/translation/vllm
     vllm_gpu_memory_utilization: 0.22
+    # backend: ct2 -- CTranslate2 model server. The converted model directory
+    # carries its own tokenizer (hf_tokenizer/).
+    ct2:
+      model_dir: /srv/translation/ct2_int8_v20
+      # cpu uses the PyPI-wheel image; cuda | auto build Dockerfile.ct2-gpu
+      # (CTranslate2 compiled with CUDA for cuda.arch).
+      device: cuda            # cpu | cuda | auto
+      compute_type: int8_float16   # GPU; int8_float32 on cpu
+      intra_threads: 4        # threads per worker; workers come from lanes
+      # name:max_source_tokens:workers. Requests route to the first lane that
+      # fits; an idle longer lane also takes shorter requests.
+      lanes: "short:64:1,long:256:1"
+      max_batch_size: 16
+      max_wait_ms: 10
+      beam_size: 5            # previews and finals
+    # Live translation previews (all backends). Disable, or require more ASR
+    # words / a longer gap between preview requests, to cut model load.
+    partials:
+      enabled: true
+      min_tokens: 5
+      min_request_interval_ms: 300
     log_dir: nmt/docker/logs
     cleanup_enabled: false
     cleanup_url: http://host.docker.internal:5013/postprocess
     cleanup_timeout_s: 5.0
 
   bridge:
-    enabled: false
+    enabled: true
     port: 9415
     log_dir: bridge/docker/logs
 
   gateway:
     port: 9416
     target_language: eng_Latn
+    # 0 leaves admission uncapped. Set a limit after measuring the full stack.
+    max_active_sessions: 0
 
 # This file is read with Docker Compose's YAML parser. The actual services are
 # defined in the existing component Compose files.

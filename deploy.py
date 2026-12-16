@@ -29,6 +29,8 @@ from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parent
 FAR_FILES = ("tokenize_and_classify.far", "verbalize.far", "post_process.far")
+#: translation.backend -> compose profile / service (nmt-<backend>). Exactly one runs.
+BACKENDS = ("onnx", "ct2", "vllm")
 
 
 def compose_command():
@@ -95,11 +97,33 @@ def configure(config, base, *, for_dotenv=False):
     cuda = config["cuda"]
     observability = config["observability"]
     profile = nmt["backend"]
-    if profile not in ("onnx", "vllm"):
-        raise ValueError("translation.backend must be onnx or vllm")
+    if profile not in BACKENDS:
+        raise ValueError(f"translation.backend must be one of {', '.join(BACKENDS)}")
+    ct2 = nmt.get("ct2", {}) or {}
+    partials = nmt.get("partials", {}) or {}
+    partials_enabled = partials.get("enabled", True)
+    if not isinstance(partials_enabled, bool):
+        raise ValueError("translation.partials.enabled must be true or false")
+    for key, default in (("min_tokens", 5), ("min_request_interval_ms", 300)):
+        value = partials.get(key, default)
+        if type(value) is not int or value < (1 if key == "min_tokens" else 0):
+            raise ValueError(f"translation.partials.{key} must be a {'positive' if key == 'min_tokens' else 'nonnegative'} integer")
+    for key, default in (("intra_threads", 4), ("max_batch_size", 16), ("beam_size", 5)):
+        value = ct2.get(key, default)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"translation.ct2.{key} must be a positive integer")
+    if str(ct2.get("device", "cuda")) not in ("cpu", "cuda", "auto"):
+        raise ValueError("translation.ct2.device must be cpu, cuda or auto")
+    ct2_cpu = str(ct2.get("device", "cuda")) == "cpu"
     use_kv_cache = nmt.get("onnx_use_kv_cache", True)
     if not isinstance(use_kv_cache, bool):
         raise ValueError("translation.onnx_use_kv_cache must be true or false")
+    decode_slots = nmt.get("onnx_decode_slots", 1)
+    max_sessions = gateway.get("max_active_sessions", 0)
+    if type(decode_slots) is not int or decode_slots < 1:
+        raise ValueError("translation.onnx_decode_slots must be a positive integer")
+    if type(max_sessions) is not int or max_sessions < 0:
+        raise ValueError("gateway.max_active_sessions must be a nonnegative integer")
     ports = {
         "asr": int(asr["port"]), "nmt": int(nmt["port"]),
         "gateway": int(gateway["port"]),
@@ -164,9 +188,32 @@ def configure(config, base, *, for_dotenv=False):
             "ONNX_TOKENIZER_DIR": str(path_at(base, nmt["onnx_tokenizer_dir"], directory=not for_dotenv))
             if profile == "onnx" or for_dotenv else "/unused",
             "TRANSLATE_ONNX_USE_KV_CACHE": flag(use_kv_cache),
+            "TRANSLATE_ONNX_DECODE_SLOTS": str(decode_slots),
             "VLLM_MODEL_PATH": str(path_at(base, nmt["vllm_model_dir"], directory=not for_dotenv))
             if profile == "vllm" or for_dotenv else "/unused",
             "VLLM_GPU_MEMORY_UTILIZATION": str(nmt["vllm_gpu_memory_utilization"]),
+            "CT2_MODEL_DIR": str(path_at(base, ct2.get("model_dir", "/unused"), directory=not for_dotenv))
+            if profile == "ct2" else "/unused",
+            "CT2_DEVICE": str(ct2.get("device", "cuda")),
+            # cuda/auto need CTranslate2 built with CUDA (Dockerfile.ct2-gpu);
+            # plain cpu keeps the small PyPI-wheel image.
+            "CT2_DOCKERFILE": "docker/Dockerfile.ct2" if ct2_cpu else "docker/Dockerfile.ct2-gpu",
+            "CT2_IMAGE": "nmt-ct2:latest" if ct2_cpu else "nmt-ct2:gpu",
+            # CTranslate2 spells compute capability 121 as 12.1.
+            "CT2_CUDA_ARCH_LIST": ";".join(f"{a[:-1]}.{a[-1]}" for a in cuda_arch.split(";") if len(a) > 1),
+            "CT2_COMPUTE_TYPE": str(ct2.get("compute_type", "int8_float32" if ct2_cpu else "int8_float16")),
+            "CT2_INTRA_THREADS": str(ct2.get("intra_threads", 4)),
+            "CT2_LANES": str(ct2.get("lanes", "short:64:1,long:256:1")),
+            "CT2_MAX_BATCH_SIZE": str(ct2.get("max_batch_size", 16)),
+            # In-flight cap from the stream service: enough to fill every lane worker's batch.
+            "CT2_BACKEND_MAX_CONCURRENCY": str(ct2.get("max_batch_size", 16) * sum(
+                int(lane.split(":")[2]) for lane in str(ct2.get("lanes", "short:64:1,long:256:1")).split(",")
+                if lane.count(":") == 2)),
+            "CT2_MAX_WAIT_MS": str(ct2.get("max_wait_ms", 10)),
+            "CT2_BEAM_SIZE": str(ct2.get("beam_size", 5)),
+            "TRANSLATE_PARTIAL_ENABLED": str(partials_enabled).lower(),
+            "TRANSLATE_PARTIAL_MIN_TOKENS": str(partials.get("min_tokens", 5)),
+            "TRANSLATE_PARTIAL_MIN_REQUEST_INTERVAL_MS": str(partials.get("min_request_interval_ms", 300)),
             "POSTPROCESS_ENABLED": str(bool(nmt["cleanup_enabled"])).lower(),
             "POSTPROCESS_POST_TRANSLATE_URL": nmt["cleanup_url"],
             "POSTPROCESS_TIMEOUT_S": str(nmt["cleanup_timeout_s"]),
@@ -187,6 +234,7 @@ def configure(config, base, *, for_dotenv=False):
         "TRANSLATE_HTTP_URL": f"http://host.docker.internal:{ports['nmt']}/v1/translate",
         "GATEWAY_PORT": str(ports["gateway"]),
         "GATEWAY_TARGET_LANGUAGE": gateway["target_language"],
+        "GATEWAY_MAX_ACTIVE_SESSIONS": str(max_sessions),
     }
     if for_dotenv:
         services["nmt"]["COMPOSE_PROFILES"] = profile
@@ -228,11 +276,11 @@ def deploy(args, env_file):
             print("Hindi FAR export is configured and will run during deployment.")
         return
 
-    other = "nmt-vllm" if profile == "onnx" else "nmt-onnx"
     nmt_all = [*compose_args(ROOT / "nmt/docker/docker-compose.yml", env_file), "--profile", "*"]
     running = output([*nmt_all, "ps", "--status", "running", "--services"], env=services["nmt"]).splitlines()
-    if other in running:
-        raise ValueError(f"{other} is already running on the translation port; stop it before switching backends")
+    for other in (f"nmt-{name}" for name in BACKENDS if name != profile):
+        if other in running:
+            raise ValueError(f"{other} is already running on the translation port; stop it before switching backends")
     if export:
         command, source = export
         print("Exporting Hindi ITN FAR files", flush=True)

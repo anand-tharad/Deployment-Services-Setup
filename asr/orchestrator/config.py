@@ -46,12 +46,8 @@ class Rc3Config:
     mode: str = "stream"
     right_context: int = 3
     primary_blank_penalty: float = 0.0
-    # 1.5 rather than 1.0 on evidence: over 530 in-domain validation clips,
-    # penalty 1.5 produced text for all 5 clips the primary left empty, where
-    # 1.0 recovered 4 and left one empty. The global WER cost of 1.5
-    # (0.2217 vs 0.2047) never applies here, because the retry only ever runs
-    # on clips that already produced nothing.
-    retry_blank_penalty: float = 1.5
+    # Retry on clips the primary left empty. 1.0, the value the fallback was tuned on.
+    retry_blank_penalty: float = 1.0
     # Pre-fix cache-aware stream startup. True reproduces transcripts measured
     # against a build without the upstream streaming-startup fix.
     legacy_first_chunk: bool = False
@@ -119,6 +115,7 @@ class PolicyConfig:
     # 99% of requests that never reach it.
     # Valid values depend on `primary`: with rc6 primary the fallbacks are
     # rc3_bp1 and rc3_bp0; with rc3 primary they are rc6 and rc3_bp1.
+    # "bp1" is the retry penalty, retry_blank_penalty = 1.0.
     prefer: str = "rc3_bp1"
     # Overall deadline for the fallback stage, independent of the per-branch
     # timeouts. Bounds worst-case request latency.

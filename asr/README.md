@@ -10,7 +10,9 @@ Hindi ITN and Hindi-Punk apply to finals. The WebSocket final has
 `text_no_itn` (before ITN, after any profanity masking), `text_itn` (native
 final before Hindi-Punk), and `text` (the client-facing final). Partial events
 remain decoder hypotheses. See [ITN](ITN.md) and [Hindi-Punk](PUNCTUATION.md)
-for standalone checks.
+for standalone checks. See [stream padding](STREAM_PADDING.md) for the decided
+160 ms / 80 ms turn padding and the engine's
+end-of-stream flush that invents tail words.
 
 ## Defaults
 
@@ -19,7 +21,8 @@ for standalone checks.
 | Published port and native ports | Host `9413` → orchestrator `8090`; RC6 is container-local on `8082` |
 | Language and audio | `hi-IN`; WebSocket PCM16, with `16000` Hz mono as the session default |
 | Primary and retries | `rc6` primary; streaming for both engines; fallback preference `rc3_bp1` |
-| RNNT right context and penalty | RC3 `3`, RC6 `6`; first-pass blank penalty `0.0`, RC3 retry `1.5` |
+| RNNT right context and penalty | RC3 `3`, RC6 `6`; first-pass blank penalty `0.0`, RC3 retry `1.0` |
+| Turn padding | `160` ms PCM zeros before and `80` ms after each turn; per-session `pad_start_ms` / `pad_end_ms` |
 | Client-controlled boundaries | `commit` finishes a turn; `close` flushes the tail; server endpointing defaults off |
 | Model | Required GGUF. The master YAML uses placeholder `/srv/nemotron/models/nemotron-hi.gguf` |
 | Native build | CUDA `13.0.0`; GPU architecture detected by the launcher; NeMo-Speech.cpp ref `feat/per-request-blank-penalty` |
@@ -65,3 +68,20 @@ on the GPU host before starting ASR.
 | Hindi ITN rules or exported FARs | Export the matching set of FARs and restart ASR so the native runtime reloads them. See [ITN](ITN.md). |
 | Hindi-Punk FP16 model or tokenizer | Deploy matching artifacts, update the paths in config, and recreate ASR to load them. See [Hindi-Punk](PUNCTUATION.md). |
 | Observability settings | The master YAML applies the payload flag across services. See [trace settings](../common/README.md). |
+
+## Retry blank penalty: 1.0
+
+When the main ASR (RC6, blank penalty 0) returns nothing, RC3 re-decodes the clip
+with the retry penalty. The penalty is fixed at **1.0**. It was 1.5 by mistake until 2026-12-15.
+
+Measured on spark-d341 against `reference_hi_vad` for all 6,374 nov14_30 clips (2026-12-15):
+
+| | 1.5 | 1.0 |
+|---|---|---|
+| Overall WER | 31.80% | 31.58% |
+| WER on the 1,366 retried clips | 100.8% | 95.1% |
+| Text invented on clips with an empty reference | 129 | 96 |
+| Exact matches on retried clips with speech | 86 | 76 |
+
+1.5 recovers a little more speech but invents more text on silence; 1.0 has fewer
+errors overall. Main-ASR output is unaffected (200/200 control clips identical).

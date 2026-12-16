@@ -66,6 +66,20 @@ case "${MODEL_KIND:-}" in
         READY_CHECK() { curl -fsS -m 2 "${READY_URL}" 2>/dev/null | grep -q '"status":"ok"'; }
         export TRANSLATE_BACKEND_URL="http://127.0.0.1:${MODEL_PORT}"
         ;;
+    ct2)
+        if [[ -z "${TRANSLATE_CT2_MODEL_DIR:-}" || ! -d "${TRANSLATE_CT2_MODEL_DIR}" ]]; then
+            echo "FATAL: TRANSLATE_CT2_MODEL_DIR ('${TRANSLATE_CT2_MODEL_DIR:-}') is not a directory inside the container." >&2
+            echo "       Mount the converted CTranslate2 model, e.g.:" >&2
+            echo "         -v /host/ct2_int8_v20:/models/ct2:ro -e TRANSLATE_CT2_MODEL_DIR=/models/ct2" >&2
+            exit 1
+        fi
+        log "starting CTranslate2 model server on ${MODEL_PORT} (device=${TRANSLATE_CT2_DEVICE:-cpu})"
+        PORT="${MODEL_PORT}" python3 -m indic_translate_stream.ct2_server.app &
+        pids+=($!)
+        READY_URL="http://127.0.0.1:${MODEL_PORT}/health"
+        READY_CHECK() { curl -fsS -m 2 "${READY_URL}" 2>/dev/null | grep -q '"status":"ok"'; }
+        export TRANSLATE_BACKEND_URL="http://127.0.0.1:${MODEL_PORT}"
+        ;;
     vllm)
         if [[ -z "${TRANSLATE_MODEL_PATH:-}" ]]; then
             echo "FATAL: TRANSLATE_MODEL_PATH is not set." >&2
@@ -97,8 +111,8 @@ case "${MODEL_KIND:-}" in
         export TRANSLATE_BACKEND_URL="http://127.0.0.1:${MODEL_PORT}/v1"
         ;;
     *)
-        echo "FATAL: MODEL_KIND is '${MODEL_KIND:-<unset>}', expected 'onnx' or 'vllm'." >&2
-        echo "       This is baked into the image (Dockerfile.onnx / Dockerfile.vllm) -- it should never be unset." >&2
+        echo "FATAL: MODEL_KIND is '${MODEL_KIND:-<unset>}', expected 'onnx', 'ct2' or 'vllm'." >&2
+        echo "       This is baked into the image (Dockerfile.onnx / .ct2 / .vllm) -- it should never be unset." >&2
         exit 1
         ;;
 esac

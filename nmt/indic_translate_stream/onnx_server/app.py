@@ -60,20 +60,24 @@ From the deployment root with the ONNX requirements installed:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
 import time
+from collections import deque
+from contextlib import asynccontextmanager
+from threading import Event
 from typing import Optional
 
-from asr_observability import TransportObservability
+from asr_observability import TransportObservability, observe
 
 os.environ.setdefault("USE_TF", "0")
 os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
 os.environ.setdefault("DISABLE_TF", "1")
 
 try:
-    from fastapi import FastAPI, HTTPException
+    from fastapi import FastAPI, HTTPException, Request
     from fastapi.responses import JSONResponse
     from pydantic import BaseModel
     import uvicorn
@@ -109,7 +113,8 @@ _state: dict = {
     "decoder": None,
     "decoder_past": None,
     "tokenizer": None,
-    "processor": None,
+    # A factory, not an instance: see _translate_sync.
+    "new_processor": None,
     "cache_mapping": None,
     "decoder_outputs": None,
     "cached_outputs": None,
@@ -189,7 +194,10 @@ def _load() -> None:
     tokenizer = AutoTokenizer.from_pretrained(
         TOKENIZER_DIR, trust_remote_code=True, local_files_only=True
     )
-    processor = IndicProcessor(inference=True)
+    def new_processor():
+        return IndicProcessor(inference=True)
+
+    new_processor()  # fail at startup, not on the first request
 
     # decoder_start_token_id is a MODEL config field, not a tokenizer one, and
     # for this checkpoint it is NOT the same as tokenizer.bos_token_id (bos=0,
@@ -241,7 +249,7 @@ def _load() -> None:
         decoder=decoder,
         decoder_past=decoder_past,
         tokenizer=tokenizer,
-        processor=processor,
+        new_processor=new_processor,
         cache_mapping=cache_mapping,
         decoder_outputs=decoder_outputs,
         cached_outputs=cached_outputs,
@@ -278,6 +286,100 @@ class TranslateRequest(BaseModel):
     tgt_lang: str = "eng_Latn"
     max_new_tokens: int = 128
     beam_size: int = DEFAULT_BEAM_SIZE
+    preview: bool = False
+    #: Seconds the caller will wait, queueing included. Past it the request is
+    #: dropped from the queue or stopped between decode steps, even if the
+    #: disconnect never reaches this process.
+    deadline_s: Optional[float] = None
+
+
+class DecodeCancelled(Exception):
+    """Raised when the caller no longer needs the decode."""
+
+
+class Cancellation(Event):
+    """A thread-safe stop flag that remembers why it was set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reason: Optional[str] = None
+
+    def cancel(self, reason: str) -> None:
+        if not self.is_set():
+            self.reason = reason
+            self.set()
+
+
+class DecodeQueue:
+    """Serve FIFO within each class and bound how often finals pass previews."""
+
+    MAX_FINALS_WHILE_PREVIEW_WAITS = 2
+
+    def __init__(self, slots: int = 1):
+        if slots < 1:
+            raise ValueError("TRANSLATE_ONNX_DECODE_SLOTS must be >= 1")
+        self.slots = slots
+        self.changed = asyncio.Condition()
+        self.finals = deque()
+        self.previews = deque()
+        self.running = 0
+        self.finals_since_preview = 0
+        self._wakers: set = set()
+
+    def next_ticket(self):
+        if self.previews and (
+            not self.finals or self.finals_since_preview >= self.MAX_FINALS_WHILE_PREVIEW_WAITS
+        ):
+            return self.previews[0]
+        return self.finals[0]
+
+    @asynccontextmanager
+    async def slot(self, preview: bool, cancelled: Event):
+        ticket = object()
+        queue = self.previews if preview else self.finals
+        async with self.changed:
+            queue.append(ticket)
+            try:
+                await self.changed.wait_for(
+                    lambda: cancelled.is_set()
+                    or (self.running < self.slots and self.next_ticket() is ticket)
+                )
+                if cancelled.is_set():
+                    raise DecodeCancelled
+                self.running += 1
+                if preview or not self.previews:
+                    self.finals_since_preview = 0
+                else:
+                    self.finals_since_preview += 1
+            finally:
+                queue.remove(ticket)
+                self.changed.notify_all()
+        try:
+            yield
+        finally:
+            async with self.changed:
+                self.running -= 1
+                self.changed.notify_all()
+
+    async def _wake(self):
+        async with self.changed:
+            self.changed.notify_all()
+
+    async def watch_disconnect(self, request: Request, cancelled: Cancellation):
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        cancelled.cancel("disconnected")
+        await self._wake()
+
+    def expire(self, cancelled: Cancellation):
+        """Timer callback: the caller's deadline has passed."""
+        cancelled.cancel("deadline")
+        task = asyncio.get_running_loop().create_task(self._wake())
+        self._wakers.add(task)
+        task.add_done_callback(self._wakers.discard)
+
+
+_decode_queue = DecodeQueue(int(os.getenv("TRANSLATE_ONNX_DECODE_SLOTS", "1")))
 
 
 class TranslateResponse(BaseModel):
@@ -298,15 +400,43 @@ async def health() -> JSONResponse:
 
 
 @app.post("/translate", response_model=TranslateResponse)
-async def translate(payload: TranslateRequest) -> TranslateResponse:
+async def translate(payload: TranslateRequest, request: Request) -> TranslateResponse:
     if _state["encoder"] is None:
         raise HTTPException(status_code=503, detail="model not loaded")
-    import asyncio
-
+    cancelled = Cancellation()
+    monitor = asyncio.create_task(_decode_queue.watch_disconnect(request, cancelled))
+    expiry = None
+    if payload.deadline_s is not None and payload.deadline_s > 0:
+        expiry = asyncio.get_running_loop().call_later(payload.deadline_s, _decode_queue.expire, cancelled)
+    queued_at = time.perf_counter()
     try:
-        return await asyncio.to_thread(_translate_sync, payload)
+        async with _decode_queue.slot(payload.preview, cancelled):
+            started_at = time.perf_counter()
+            observe("onnx.decode.start", preview=payload.preview,
+                    queue_ms=round((started_at - queued_at) * 1000, 3))
+            worker = asyncio.create_task(asyncio.to_thread(_translate_sync, payload, cancelled))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancelled.set()
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
+            finally:
+                observe("onnx.decode.end", preview=payload.preview, cancelled=cancelled.reason,
+                        decode_ms=round((time.perf_counter() - started_at) * 1000, 3))
+    except DecodeCancelled as error:
+        observe("onnx.decode.cancelled", preview=payload.preview, reason=cancelled.reason,
+                elapsed_ms=round((time.perf_counter() - queued_at) * 1000, 3))
+        if cancelled.reason == "deadline":
+            raise HTTPException(status_code=504, detail="translation deadline exceeded") from error
+        raise HTTPException(status_code=499, detail="translation caller disconnected") from error
     except KeyError as error:
         raise HTTPException(status_code=400, detail=f"unsupported language: {error}") from error
+    finally:
+        if expiry is not None:
+            expiry.cancel()
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
 
 
 # --------------------------------------------------------------- decoding --
@@ -405,6 +535,7 @@ def _beam_search_decode(
     eos_token_id: int,
     decoder_start_token_id: int,
     start_time: float,
+    cancelled: Optional[Event] = None,
 ):
     """Standard beam search over the same ONNX graphs
     the greedy path below uses -- tried as a fix for a real failure mode
@@ -447,6 +578,8 @@ def _beam_search_decode(
     generated_length = 2
 
     while sequences and generated_length < max_target_length:
+        if cancelled is not None and cancelled.is_set():
+            raise DecodeCancelled
         active = len(sequences)
         if USE_KV_CACHE:
             last_tokens = np.array([[seq[-1]] for seq in sequences], dtype=np.int64)
@@ -497,6 +630,13 @@ def _beam_search_decode(
 
         if len(finished) >= beam_size:
             break
+        # Stop once no active beam can still beat the best finished one. The
+        # beam does not refill after a hypothesis ends, so waiting for every
+        # beam to emit EOS let one wandering beam run to max_target_length:
+        # an 8192-step final, or a 512-step preview that outlives its caller,
+        # while the reported completion_tokens stayed short.
+        if finished and max(item[0] for item in finished) >= float(beam_scores.max()) / generated_length:
+            break
 
     for seq, score in zip(sequences, beam_scores):
         finished.append((float(score) / len(seq), seq))
@@ -511,11 +651,22 @@ def _beam_search_decode(
     return output_tokens, ttft_s, truncated
 
 
-def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
+def _translate_sync(payload: TranslateRequest, cancelled: Optional[Event] = None) -> TranslateResponse:
+    if cancelled is not None and cancelled.is_set():
+        raise DecodeCancelled
     tokenizer = _state["tokenizer"]
-    processor = _state["processor"]
+    # One IndicProcessor per request, never shared. preprocess_batch pushes a
+    # placeholder map onto a queue inside the processor; postprocess_batch
+    # pops one and then clears the whole queue. With a shared instance, two
+    # overlapping requests push two maps, the first to finish pops its own
+    # and clears the other's, and the second blocks forever on an empty
+    # queue -- until the next request pushes a map, which it then takes, and
+    # that request blocks instead. Every response after that arrives one
+    # request late (reproduced on spark-d341, 2026-12-10). A per-request
+    # instance also means a request that fails between the two calls cannot
+    # leave a stale map for the next one. Construction costs ~0.1 ms.
+    processor = _state["new_processor"]()
     eos_token_id = _state["eos_token_id"]
-    max_target_length = max(1, payload.max_new_tokens)
 
     start = time.perf_counter()
     processed = processor.preprocess_batch(
@@ -527,6 +678,7 @@ def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
     input_ids = tokenized["input_ids"]
     attention_mask = tokenized["attention_mask"]
     prompt_tokens = int(input_ids.shape[1])
+    max_target_length = max(1, payload.max_new_tokens)
 
     encoder_hidden_states = _run_encoder(input_ids, attention_mask)
 
@@ -539,6 +691,7 @@ def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
             eos_token_id,
             _state["decoder_start_token_id"],
             start,
+            cancelled,
         )
     else:
         generated_tokens = [_state["decoder_start_token_id"]]
@@ -548,6 +701,8 @@ def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
 
         truncated = True
         while len(generated_tokens) < max_target_length:
+            if cancelled is not None and cancelled.is_set():
+                raise DecodeCancelled
             if next_token == eos_token_id:
                 truncated = False
                 break
@@ -578,7 +733,7 @@ def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8090")))
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8090")), ws_ping_interval=100, ws_ping_timeout=100)
     return 0
 
 

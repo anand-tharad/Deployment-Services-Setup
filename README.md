@@ -17,6 +17,7 @@ specifically an **H200** (x86_64, Hopper), the real production target.
 | Nemotron ASR and native RC3/RC6 | [ASR](asr/README.md) |
 | Hindi number normalization | [ITN](asr/ITN.md) |
 | Hindi-Punk FP16 | [Punctuation](asr/PUNCTUATION.md) |
+| Turn padding and invented tail words | [Stream padding](asr/STREAM_PADDING.md) |
 | ONNX and vLLM translation | [Translation](nmt/README.md) |
 | Standalone ASR and translation relay | [Bridge](bridge/README.md) |
 | Public WebSocket | [Gateway](gateway/README.md) |

@@ -6,15 +6,8 @@ decode loop is ours (greedy, over three ONNX Runtime sessions with a KV
 cache), so it measures a real time-to-first-token itself and reports it as a
 plain field, rather than this backend inferring one from stream chunks.
 
-Cancellation is weaker than VllmBackend's. There, closing the HTTP response
-tells vLLM to abort the in-flight sequence. Here, closing the connection does
-not stop the server's decode loop once dispatched -- ONNX Runtime calls are
-synchronous C++ calls with no cancellation hook wired up on the server side.
-Acceptable for this model: these are single-sentence partial/final
-translations in the tens-to-low-hundreds of milliseconds, not vLLM's longer
-generations, so a few stranded decodes cost little. cancel_superseded should
-stay off for the same reason it is off by default for vLLM -- see
-config.py:PartialConfig.cancel_superseded.
+The server watches for HTTP disconnects and stops decoding between model
+steps. An ONNX Runtime call already in progress must return first.
 """
 
 from __future__ import annotations
@@ -31,6 +24,9 @@ log = logging.getLogger("translate.backend.onnx")
 
 
 class OnnxBackend:
+    #: Reported in observability events. Ct2Backend reuses this client unchanged.
+    name = "onnx"
+
     def __init__(self, config: BackendConfig) -> None:
         try:
             import httpx
@@ -65,6 +61,7 @@ class OnnxBackend:
             "src_lang": self.config.source_language,
             "tgt_lang": target_language,
             "max_new_tokens": max_new_tokens,
+            "preview": request_id.rsplit(":", 1)[-1].startswith("p"),
         }
         watch = Stopwatch()
         async with self._gate:
@@ -81,7 +78,7 @@ class OnnxBackend:
             except Exception as error:
                 raise BackendError(f"{type(error).__name__}: {error}") from error
 
-        observe("translation.backend.response", backend="onnx", backend_request_id=request_id,
+        observe("translation.backend.response", backend=self.name, backend_request_id=request_id,
                 status=response.status_code, duration_ms=round(watch.elapsed * 1000, 3))
         if response.status_code >= 400:
             body = response.text[:500]
@@ -108,3 +105,10 @@ class OnnxBackend:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+class Ct2Backend(OnnxBackend):
+    """The CTranslate2 model server (ct2_server/app.py) speaks the same
+    /translate contract, so the client is the same; only the label differs."""
+
+    name = "ct2"

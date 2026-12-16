@@ -47,8 +47,12 @@ services:
       NEMOTRON_PUNCT_TOKENIZER_PATH: ${NEMOTRON_PUNCT_TOKENIZER_PATH:-}
       NEMO_SPEECH_LOG_ITN: ${NEMO_SPEECH_LOG_ITN:-0}
       NEMO_SPEECH_TIME_ITN: ${NEMO_SPEECH_TIME_ITN:-0}
+      NEMOTRON_ITN_WORKERS: ${NEMOTRON_ITN_WORKERS:-10}
+      NEMOTRON_ITN_PARTIALS: ${NEMOTRON_ITN_PARTIALS:-1}
       NEMOTRON_LOG_WS_PAYLOADS: ${NEMOTRON_LOG_WS_PAYLOADS:-0}
       TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
+      # RC6 engine processes in this container (consecutive internal ports).
+      NEMOTRON_RC6_INSTANCES: ${NEMOTRON_RC6_INSTANCES:-2}
       # No default: this must point at the GGUF under the /models mount
       # below. A missing value fails loudly in docker/entrypoint.sh rather
       # than starting against nothing. The same file is used for RC6 inside

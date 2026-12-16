@@ -61,9 +61,39 @@ class Settings:
     max_session_bytes: int = int(os.getenv("GATEWAY_MAX_SESSION_MB", "200")) * 1024 * 1024
     endpointing_ms: int = int(os.getenv("GATEWAY_ENDPOINTING_MS", "800"))
     target_language: str = os.getenv("GATEWAY_TARGET_LANGUAGE", "eng_Latn")
+    max_active_sessions: int = int(os.getenv("GATEWAY_MAX_ACTIVE_SESSIONS", "0"))
+    # How long a streaming final transcript waits for its translation before
+    # the gateway sends it anyway, with an empty translation and
+    # translation_status "timeout". The transcript must never be held hostage
+    # by a slow or stuck translator.
+    final_translation_timeout_s: float = float(os.getenv("GATEWAY_FINAL_TRANSLATION_TIMEOUT_S", "5"))
+    # Hard cap on the whole close handshake, from the client's "close" to the
+    # gateway ending the session. Normally the session ends as soon as ASR has
+    # finished and every final has gone out; this only bounds a stuck ASR.
+    close_drain_timeout_s: float = float(os.getenv("GATEWAY_CLOSE_DRAIN_TIMEOUT_S", "10"))
+    # The same budget for batch sessions, whose single utterance can be a whole
+    # recording and so legitimately take longer to translate.
+    batch_translation_timeout_s: float = float(os.getenv("GATEWAY_BATCH_TRANSLATION_TIMEOUT_S", "180"))
+    # What a final carries as its translation when there is none: ASR heard
+    # nothing, the model returned nothing, or translation failed / timed out.
+    # translation_status says which. Partials are unaffected.
+    no_translation_text: str = os.getenv("GATEWAY_NO_TRANSLATION_TEXT", "N/A")
 
 
 SETTINGS = Settings()
+if SETTINGS.max_active_sessions < 0:
+    raise ValueError("GATEWAY_MAX_ACTIVE_SESSIONS must be >= 0")
+if min(SETTINGS.final_translation_timeout_s, SETTINGS.batch_translation_timeout_s,
+       SETTINGS.close_drain_timeout_s) <= 0:
+    raise ValueError("GATEWAY_FINAL_TRANSLATION_TIMEOUT_S, GATEWAY_BATCH_TRANSLATION_TIMEOUT_S and "
+                     "GATEWAY_CLOSE_DRAIN_TIMEOUT_S must be > 0")
+_active_sessions = 0
+# Sockets to the ASR and translation services: no client keepalive pings.
+# websockets' default (ping every 20 s, close if no pong within 20 s) drops a
+# live session whenever an upstream is busy rather than dead; seen on
+# spark-d341 with nemo-speech under 40 concurrent streams. Both upstreams are
+# local, a dead one still closes the socket, and finals have their own deadline.
+UPSTREAM_WS = {"max_size": None, "ping_interval": None}
 SETTINGS.storage.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Hospital ASR Gateway", version="0.1.0")
 app.add_middleware(TransportObservability, service="gateway", perimeter=True)
@@ -215,6 +245,24 @@ async def _send_error(socket: WebSocket, session: PublicSession | None, message:
     await socket.send_json(body)
 
 
+def _final_translation(translation: str, source: str, status: str) -> tuple[str, str]:
+    """A final never goes out with an empty translation.
+
+    Returns (translation, status). An empty translation becomes
+    SETTINGS.no_translation_text; an otherwise-"ok" status says why it was
+    empty: "no_input" when ASR produced no text, "empty" when the model
+    returned nothing. Failure statuses (timeout, error, unavailable) are kept.
+    """
+    if not source.strip():
+        # Nothing was said: whatever the translator produced is not a translation.
+        return SETTINGS.no_translation_text, "no_input" if status == "ok" else status
+    if translation.strip():
+        return translation, status
+    if status == "ok":
+        status = "empty"
+    return SETTINGS.no_translation_text, status
+
+
 async def _translate_once(text: str, session: PublicSession) -> tuple[str, str, str, str]:
     """Returns (display_text, translation, raw_text, raw_translation).
 
@@ -249,7 +297,7 @@ async def _nemotron_batch(spool: PcmSpool, session: PublicSession) -> tuple[str,
     replayed from it because this upstream API is a realtime WebSocket.
     """
     wav_path = await asyncio.to_thread(spool.build_wav)
-    async with connect_traced(websockets.connect, SETTINGS.asr_ws_url, max_size=None) as asr:
+    async with connect_traced(websockets.connect, SETTINGS.asr_ws_url, **UPSTREAM_WS) as asr:
         await asr.send(json.dumps({
             "type": "session.update",
             "session": {
@@ -333,11 +381,26 @@ async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) 
             text = await _bodhan_batch(spool, public)
         else:
             text = await _hi_batch(spool, public)
-        display_text, translation, raw_text, raw_translation = await _translate_once(text, public)
-        await socket.send_json(public.result(
+        status, error_detail = "ok", None
+        try:
+            display_text, translation, raw_text, raw_translation = await asyncio.wait_for(
+                _translate_once(text, public), SETTINGS.batch_translation_timeout_s
+            )
+        except Exception as error:
+            # The transcript is still worth returning without its translation.
+            status = "timeout" if isinstance(error, asyncio.TimeoutError) else "error"
+            error_detail = f"{type(error).__name__}: {error}"[:300]
+            observe("gateway.translation_fallback", mode="batch", translation_status=status, error=error_detail)
+            display_text, translation, raw_text, raw_translation = text, "", text, ""
+        translation, status = _final_translation(translation, text, status)
+        body = public.result(
             utterance_id, display_text, translation, True,
             raw_text=asr_raw_text if asr_raw_text is not None else raw_text, raw_translation=raw_translation,
-        ))
+        )
+        body["translation_status"] = status
+        if error_detail:
+            body["translation_error"] = error_detail
+        await socket.send_json(body)
         _event_log(
             "batch_complete",
             assessment_id=public.assessment_id,
@@ -362,9 +425,15 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
     source_text: dict[int, str] = {}
     raw_source_text: dict[int, str] = {}
     translation_text: dict[int, str] = {}
+    # Every final transcript produces exactly one final result for the client:
+    # from translation_final, or from the fallback below when the translation
+    # times out, fails, or the translation socket is gone.
+    finalized: set[int] = set()
+    deadlines: dict[int, asyncio.Task] = {}
+    translation_up = True
 
-    async with connect_traced(websockets.connect, SETTINGS.asr_ws_url, max_size=None) as asr, connect_traced(
-        websockets.connect, SETTINGS.translate_ws_url, max_size=None
+    async with connect_traced(websockets.connect, SETTINGS.asr_ws_url, **UPSTREAM_WS) as asr, connect_traced(
+        websockets.connect, SETTINGS.translate_ws_url, **UPSTREAM_WS
     ) as translator:
         await asr.send(json.dumps({
             "type": "session.update",
@@ -391,9 +460,80 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
             return "asr", event
 
         async def next_translation() -> tuple[str, Any]:
-            event = json.loads(await translator.recv())
+            try:
+                event = json.loads(await translator.recv())
+            except (websockets.ConnectionClosed, OSError) as error:
+                return "translation_down", f"{type(error).__name__}: {error}"[:300]
             observe("upstream.websocket.receive", upstream="translation", payload=event)
             return "translation", event
+
+        async def final_deadline(utterance_id: int) -> tuple[str, Any]:
+            await asyncio.sleep(SETTINGS.final_translation_timeout_s)
+            return "deadline", utterance_id
+
+        async def deliver_final(
+            utterance_id: int,
+            translation: str,
+            status: str,
+            *,
+            text: str | None = None,
+            raw_text: str | None = None,
+            raw_translation: str = "",
+            error: str | None = None,
+        ) -> None:
+            if utterance_id in finalized:
+                if status == "ok":
+                    # The fallback already went out; one final per utterance.
+                    observe("gateway.translation_late", utterance_id=utterance_id)
+                return
+            finalized.add(utterance_id)
+            timer = deadlines.pop(utterance_id, None)
+            if timer is not None:
+                timer.cancel()
+                tasks.discard(timer)
+            if text is None:
+                text = source_text.get(utterance_id, "")
+            if raw_text is None:
+                raw_text = raw_source_text.get(utterance_id, text)
+            translation, status = _final_translation(translation, text, status)
+            body = public.result(
+                utterance_id, text, translation, True, raw_text=raw_text, raw_translation=raw_translation
+            )
+            body["translation_status"] = status
+            if error:
+                body["translation_error"] = error
+            await socket.send_json(body)
+            if status != "ok":
+                observe("gateway.translation_fallback", mode="stream", utterance_id=utterance_id,
+                        translation_status=status, error=error)
+            _event_log(
+                "stream_final",
+                assessment_id=public.assessment_id,
+                session_id=public.session_id,
+                utterance_id=utterance_id,
+                language=public.language,
+                translation_status=status,
+            )
+
+        async def flush_pending(status: str, reason: str) -> None:
+            for utterance_id in list(deadlines):
+                await deliver_final(utterance_id, "", status, error=reason)
+
+        async def mark_translation_down(reason: str) -> None:
+            nonlocal translation_up
+            if not translation_up:
+                return
+            translation_up = False
+            observe("gateway.translation_down", error=reason)
+            await flush_pending("unavailable", reason)
+
+        async def to_translator(message: dict[str, Any]) -> None:
+            if not translation_up:
+                return
+            try:
+                await translator.send(json.dumps(message, ensure_ascii=False))
+            except (websockets.ConnectionClosed, OSError) as error:
+                await mark_translation_down(f"{type(error).__name__}: {error}"[:300])
 
         tasks = {
             asyncio.create_task(next_client()),
@@ -401,17 +541,45 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
             asyncio.create_task(next_translation()),
         }
         closing = False
+        asr_ended = False
+        loop = asyncio.get_running_loop()
+        drain_until = 0.0
         try:
             while tasks:
+                # ASR has sent its last final and each has had its answer (or
+                # its deadline): nothing is left to wait for, so do not wait on
+                # the translator's own session_ended, which a stuck one never sends.
+                if closing and asr_ended and not deadlines:
+                    return
+                if closing and not drain_until:
+                    drain_until = loop.time() + SETTINGS.close_drain_timeout_s
                 done, _ = await asyncio.wait(
-                    tasks, timeout=180 if closing else None, return_when=asyncio.FIRST_COMPLETED
+                    tasks,
+                    timeout=max(0.0, drain_until - loop.time()) if closing else None,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
                     observe("gateway.drain_timeout")
+                    await flush_pending("timeout", "translation did not finish before the session closed")
                     return
                 for task in done:
+                    # A deadline timer can be discarded by deliver_final while
+                    # it is already in this done set.
+                    if task not in tasks:
+                        continue
                     tasks.remove(task)
                     origin, event = await task
+                    if origin == "deadline":
+                        await deliver_final(
+                            event, "", "timeout",
+                            error=f"no translation within {SETTINGS.final_translation_timeout_s:g}s",
+                        )
+                        continue
+                    if origin == "translation_down":
+                        await mark_translation_down(event)
+                        if closing:
+                            return
+                        continue
                     if origin == "client":
                         if event.get("type") == "websocket.disconnect":
                             return
@@ -434,7 +602,7 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                     elif origin == "asr":
                         kind = event.get("type")
                         if kind in {"partial_transcript", "endpoint_detected", "final_transcript"}:
-                            await translator.send(json.dumps(event, ensure_ascii=False))
+                            await to_translator(event)
                         if kind == "partial_transcript":
                             utterance_id = public.active()
                             text = str(event.get("text") or "")
@@ -449,10 +617,23 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                             source_text[utterance_id] = str(event.get("text") or "")
                             if isinstance(event.get("text_no_itn"), str):
                                 raw_source_text[utterance_id] = event["text_no_itn"]
+                            if translation_up:
+                                timer = asyncio.create_task(final_deadline(utterance_id))
+                                deadlines[utterance_id] = timer
+                                tasks.add(timer)
+                            else:
+                                await deliver_final(
+                                    utterance_id, "", "unavailable", error="translation service unavailable"
+                                )
                         elif kind == "error":
                             await _send_error(socket, public, str(event.get("message") or "Nemotron error"))
                         elif kind == "session_ended" and closing:
-                            await translator.send(json.dumps(event))
+                            asr_ended = True
+                            if not translation_up:
+                                return
+                            await to_translator(event)
+                            if not translation_up:
+                                return
                             continue
                         tasks.add(asyncio.create_task(next_asr()))
                     else:
@@ -463,7 +644,9 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                         utterance_id = upstream_to_public.get(int(upstream_id or 0))
                         if utterance_id is None:
                             utterance_id = public.active()
-                        if kind == "translation_partial":
+                        if kind == "translation_partial" and utterance_id in finalized:
+                            pass  # its final already went out; a preview now would regress it
+                        elif kind == "translation_partial":
                             translation_text[utterance_id] = _join_translation(event)
                             await socket.send_json(public.result(
                                 utterance_id,
@@ -478,21 +661,23 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                                 utterance_id, str(event.get("raw_text") or source_text.get(utterance_id, ""))
                             )
                             raw_translation = str(event.get("raw_translation") or "")
-                            await socket.send_json(public.result(
-                                utterance_id, text, translation, True,
-                                raw_text=raw_text, raw_translation=raw_translation,
-                            ))
-                            _event_log(
-                                "stream_final",
-                                assessment_id=public.assessment_id,
-                                session_id=public.session_id,
-                                utterance_id=utterance_id,
-                                language=public.language,
+                            await deliver_final(
+                                utterance_id, translation, "ok",
+                                text=text, raw_text=raw_text, raw_translation=raw_translation,
                             )
                         elif kind == "translation_session_ended" and closing:
+                            await flush_pending("error", "translation session ended without a final")
                             return
                         elif kind == "translation_error":
-                            await _send_error(socket, public, str(event.get("message") or "translation error"))
+                            message = str(event.get("message") or "translation error")
+                            # The engine tags a failed final with its utterance;
+                            # answer that utterance now instead of waiting out
+                            # the deadline. Session-level errors carry no id.
+                            if (upstream_id is not None and event.get("is_final") is not False
+                                    and utterance_id in deadlines):
+                                await deliver_final(utterance_id, "", "error", error=message)
+                            else:
+                                await _send_error(socket, public, message)
                         tasks.add(asyncio.create_task(next_translation()))
         finally:
             for task in tasks:
@@ -576,14 +761,27 @@ async def readyz() -> JSONResponse:
 
 @app.websocket("/v1/asr")
 async def asr_gateway(socket: WebSocket) -> None:
+    global _active_sessions
     await socket.accept()
     public: PublicSession | None = None
     spool: PcmSpool | None = None
+    admitted = False
     try:
         opening = await socket.receive_json()
         if opening.get("type") != "session.start":
             raise ProtocolError("the first message must be type=session.start")
         public = _start_session(opening)
+        limit = SETTINGS.max_active_sessions
+        if limit and _active_sessions >= limit:
+            observe("gateway.session_rejected", active_sessions=_active_sessions, max_active_sessions=limit)
+            await socket.send_json({
+                "type": "error", "code": "server_busy", "message": "Gateway is at session capacity",
+                "request_id": current_request_id(),
+            })
+            await socket.close(code=1013)
+            return
+        _active_sessions += 1
+        admitted = True
         _event_log(
             "session_started",
             assessment_id=public.assessment_id,
@@ -628,9 +826,11 @@ async def asr_gateway(socket: WebSocket) -> None:
         LOG.exception("gateway failure")
         await _send_error(socket, public, "gateway processing failed: " + str(error))
     finally:
+        if admitted:
+            _active_sessions -= 1
         if spool:
             spool.cleanup()
-        if public:
+        if admitted and public:
             _event_log("session_closed", assessment_id=public.assessment_id, session_id=public.session_id)
 
 

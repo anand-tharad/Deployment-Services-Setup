@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# nmt-ct2 on the GPU: the same image as Dockerfile.ct2, with CTranslate2
+# compiled from source with CUDA. Needed on aarch64 (DGX Spark / GB10), where
+# the PyPI ctranslate2 wheel is CPU-only.
+#
+#   docker build -f docker/Dockerfile.ct2-gpu -t nmt-ct2:gpu ..
+#
+# deploy.py selects this file and image when translation.ct2.device is cuda.
+#
+# CUDA_ARCH_LIST is the GPU's compute capability: 12.1 for the GB10, 9.0 for
+# an H100/H200. On x86_64 the PyPI wheel already ships CUDA support, so there
+# Dockerfile.ct2 with a CUDA runtime base is the simpler route (see its header).
+#
+# Tested on spark-d341 (GB10, driver 580, CUDA 13.0): beam-5 output matches the
+# HF fp32 reference set, long utterances ~0.6 s vs ~4 s on CPU.
+
+ARG CUDA_IMAGE=nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04
+
+# ---------------------------------------------------------------------------
+# Stage 1: compile CTranslate2 (library + python wheel)
+# ---------------------------------------------------------------------------
+FROM ${CUDA_IMAGE} AS ct2build
+ARG CT2_VERSION=v4.9.2
+ARG CUDA_ARCH_LIST=12.1
+ARG JOBS=12
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git cmake ninja-build build-essential python3-dev python3-pip python3-venv ca-certificates libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch ${CT2_VERSION} --recursive --shallow-submodules \
+        https://github.com/OpenNMT/CTranslate2.git /src
+WORKDIR /src/build
+# WITH_RUY: int8 GEMM for the CPU fallback on ARM (there is no MKL on aarch64).
+# cuDNN is only needed for convolutional models (Whisper), not this translator.
+RUN cmake .. -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/opt/ct2 \
+        -DWITH_CUDA=ON -DWITH_CUDNN=OFF \
+        -DCUDA_ARCH_LIST="${CUDA_ARCH_LIST}" \
+        -DCUDA_DYNAMIC_LOADING=ON \
+        -DWITH_MKL=OFF -DWITH_RUY=ON -DOPENMP_RUNTIME=COMP \
+        -DBUILD_CLI=OFF
+RUN ninja -j${JOBS} && ninja install
+ENV LD_LIBRARY_PATH=/opt/ct2/lib CTRANSLATE2_ROOT=/opt/ct2
+WORKDIR /src/python
+RUN python3 -m venv /venv && /venv/bin/pip install -q -r install_requirements.txt wheel setuptools \
+    && /venv/bin/python setup.py bdist_wheel -q && mkdir -p /out && cp dist/*.whl /out/
+
+# ---------------------------------------------------------------------------
+# Stage 2: runtime -- Dockerfile.ct2, plus the CUDA build of ctranslate2 and
+# the CUDA runtime libraries it loads (cudart, cublas, cublasLt). The GPU
+# driver itself comes from the host through the NVIDIA container runtime.
+# ---------------------------------------------------------------------------
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev build-essential curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages \
+        -r /tmp/requirements.txt \
+        "ctranslate2==4.9.2" \
+        "transformers==4.41.2" \
+        indictranstoolkit \
+        sentencepiece
+
+COPY --from=ct2build /out/ /tmp/ct2out/
+COPY --from=ct2build /opt/ct2/lib/ /opt/ct2/lib/
+COPY --from=ct2build /usr/local/cuda/lib64/libcudart.so* /usr/local/cuda/lib64/libcublas.so* \
+     /usr/local/cuda/lib64/libcublasLt.so* /opt/cuda/lib/
+RUN pip3 install --no-cache-dir --break-system-packages --force-reinstall --no-deps /tmp/ct2out/ctranslate2-*.whl \
+    && rm -rf /tmp/ct2out
+
+WORKDIR /app
+COPY indic_translate_stream/ /app/indic_translate_stream/
+COPY --from=observability asr_observability.py /app/asr_observability.py
+COPY docker/entrypoint-model.sh /app/docker-entrypoint.sh
+
+RUN if ! id -u 1000 >/dev/null 2>&1; then \
+        useradd --uid 1000 --create-home --shell /bin/bash nmt; \
+    fi \
+    && mkdir -p /app/logs /models \
+    && chown -R 1000:1000 /app /models \
+    && chmod +x /app/docker-entrypoint.sh
+
+ENV MODEL_KIND=ct2 \
+    MODEL_PORT=8092 \
+    TRANSLATE_SERVICE_PORT=8100 \
+    TRANSLATE_SERVICE_HOST=0.0.0.0 \
+    TRANSLATE_CT2_DEVICE=cuda \
+    LD_LIBRARY_PATH=/opt/ct2/lib:/opt/cuda/lib \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    PYTHONUNBUFFERED=1
+
+USER 1000:1000
+WORKDIR /app
+
+EXPOSE 8100
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${TRANSLATE_SERVICE_PORT}/health" || exit 1
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

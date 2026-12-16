@@ -29,4 +29,8 @@ def build(config: BackendConfig) -> TranslationBackend:
         from .onnx import OnnxBackend
 
         return OnnxBackend(config)
+    if config.kind == "ct2":
+        from .onnx import Ct2Backend
+
+        return Ct2Backend(config)
     raise ValueError(f"unknown backend kind {config.kind!r}")

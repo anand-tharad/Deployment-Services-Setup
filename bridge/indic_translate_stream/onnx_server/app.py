@@ -109,7 +109,8 @@ _state: dict = {
     "decoder": None,
     "decoder_past": None,
     "tokenizer": None,
-    "processor": None,
+    # A factory, not an instance: see _translate_sync.
+    "new_processor": None,
     "cache_mapping": None,
     "decoder_outputs": None,
     "cached_outputs": None,
@@ -189,7 +190,10 @@ def _load() -> None:
     tokenizer = AutoTokenizer.from_pretrained(
         TOKENIZER_DIR, trust_remote_code=True, local_files_only=True
     )
-    processor = IndicProcessor(inference=True)
+    def new_processor():
+        return IndicProcessor(inference=True)
+
+    new_processor()  # fail at startup, not on the first request
 
     # decoder_start_token_id is a MODEL config field, not a tokenizer one, and
     # for this checkpoint it is NOT the same as tokenizer.bos_token_id (bos=0,
@@ -241,7 +245,7 @@ def _load() -> None:
         decoder=decoder,
         decoder_past=decoder_past,
         tokenizer=tokenizer,
-        processor=processor,
+        new_processor=new_processor,
         cache_mapping=cache_mapping,
         decoder_outputs=decoder_outputs,
         cached_outputs=cached_outputs,
@@ -513,7 +517,11 @@ def _beam_search_decode(
 
 def _translate_sync(payload: TranslateRequest) -> TranslateResponse:
     tokenizer = _state["tokenizer"]
-    processor = _state["processor"]
+    # One IndicProcessor per request, never shared: its placeholder-map queue
+    # is cleared by postprocess_batch, so overlapping requests on a shared
+    # instance deadlock and every later response arrives one request late.
+    # See nmt/indic_translate_stream/onnx_server/app.py for the full account.
+    processor = _state["new_processor"]()
     eos_token_id = _state["eos_token_id"]
     max_target_length = max(1, payload.max_new_tokens)
 

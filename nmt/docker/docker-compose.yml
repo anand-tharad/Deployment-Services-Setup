@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Two profiles, never run together -- exactly one backend is ever "the one
+# Three profiles (onnx, ct2, vllm), never run together -- exactly one backend is ever "the one
 # that's loaded", matching backend.kind on bare metal. Bringing up one
 # profile never builds or touches the other's image, dependencies, or GPU
 # memory.
@@ -52,9 +52,13 @@ services:
 
     environment:
       TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
+      TRANSLATE_PARTIAL_ENABLED: ${TRANSLATE_PARTIAL_ENABLED:-true}
+      TRANSLATE_PARTIAL_MIN_TOKENS: ${TRANSLATE_PARTIAL_MIN_TOKENS:-5}
+      TRANSLATE_PARTIAL_MIN_REQUEST_INTERVAL_MS: ${TRANSLATE_PARTIAL_MIN_REQUEST_INTERVAL_MS:-300}
       TRANSLATE_ONNX_MODEL_DIR: /models/onnx
       TRANSLATE_ONNX_TOKENIZER_DIR: /models/tokenizer
       TRANSLATE_ONNX_USE_KV_CACHE: ${TRANSLATE_ONNX_USE_KV_CACHE:-1}
+      TRANSLATE_ONNX_DECODE_SLOTS: ${TRANSLATE_ONNX_DECODE_SLOTS:-1}
       TRANSLATE_POSTPROCESS_ENABLED: ${POSTPROCESS_ENABLED:-false}
       TRANSLATE_POSTPROCESS_POST_TRANSLATE_URL: ${POSTPROCESS_POST_TRANSLATE_URL:-http://host.docker.internal:5013/postprocess}
       TRANSLATE_POSTPROCESS_TIMEOUT_S: ${POSTPROCESS_TIMEOUT_S:-5.0}
@@ -65,6 +69,68 @@ services:
     volumes:
       - "${ONNX_MODEL_DIR:?set ONNX_MODEL_DIR to the exported onnx_fp16_v20 directory}:/models/onnx:ro,z"
       - "${ONNX_TOKENIZER_DIR:?set ONNX_TOKENIZER_DIR to the checkpoint directory carrying the tokenizer}:/models/tokenizer:ro,z"
+      - "${LOG_DIR:-./logs}:/app/logs:rw,z"
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  # CTranslate2. deploy.py picks the image from translation.ct2.device:
+  # cpu -> Dockerfile.ct2 (PyPI wheel), cuda/auto -> Dockerfile.ct2-gpu
+  # (CTranslate2 compiled with CUDA). The GPU is reserved either way so one
+  # service definition serves both; CPU mode simply does not use it. The
+  # converted model directory carries its own tokenizer, so it is the only mount.
+  nmt-ct2:
+    profiles: ["ct2"]
+    build:
+      context: ..
+      dockerfile: ${CT2_DOCKERFILE:-docker/Dockerfile.ct2-gpu}
+      args:
+        CUDA_ARCH_LIST: ${CT2_CUDA_ARCH_LIST:-12.1}
+      additional_contexts:
+        observability: ../../common
+    image: ${CT2_IMAGE:-nmt-ct2:gpu}
+    container_name: nmt-ct2
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+    extra_hosts:
+      - "host.docker.internal=${HOST_GATEWAY_ADDRESS:-host-gateway}"
+
+    environment:
+      TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
+      TRANSLATE_PARTIAL_ENABLED: ${TRANSLATE_PARTIAL_ENABLED:-true}
+      TRANSLATE_PARTIAL_MIN_TOKENS: ${TRANSLATE_PARTIAL_MIN_TOKENS:-5}
+      TRANSLATE_PARTIAL_MIN_REQUEST_INTERVAL_MS: ${TRANSLATE_PARTIAL_MIN_REQUEST_INTERVAL_MS:-300}
+      TRANSLATE_CT2_MODEL_DIR: /models/ct2
+      TRANSLATE_CT2_DEVICE: ${CT2_DEVICE:-cuda}
+      TRANSLATE_CT2_COMPUTE_TYPE: ${CT2_COMPUTE_TYPE:-int8_float16}
+      TRANSLATE_CT2_INTRA_THREADS: ${CT2_INTRA_THREADS:-4}
+      TRANSLATE_CT2_LANES: ${CT2_LANES:-short:64:1,long:256:1}
+      TRANSLATE_CT2_MAX_BATCH_SIZE: ${CT2_MAX_BATCH_SIZE:-16}
+      TRANSLATE_CT2_MAX_WAIT_MS: ${CT2_MAX_WAIT_MS:-10}
+      TRANSLATE_BACKEND_MAX_CONCURRENCY: ${CT2_BACKEND_MAX_CONCURRENCY:-32}
+      TRANSLATE_CT2_FINAL_BEAM_SIZE: ${CT2_BEAM_SIZE:-5}
+      TRANSLATE_CT2_PREVIEW_BEAM_SIZE: ${CT2_BEAM_SIZE:-5}
+      TRANSLATE_POSTPROCESS_ENABLED: ${POSTPROCESS_ENABLED:-false}
+      TRANSLATE_POSTPROCESS_POST_TRANSLATE_URL: ${POSTPROCESS_POST_TRANSLATE_URL:-http://host.docker.internal:5013/postprocess}
+      TRANSLATE_POSTPROCESS_TIMEOUT_S: ${POSTPROCESS_TIMEOUT_S:-5.0}
+
+    ports:
+      - "${SERVICE_PORT:-9414}:8100"
+
+    volumes:
+      - "${CT2_MODEL_DIR:?set CT2_MODEL_DIR to the converted CTranslate2 model directory}:/models/ct2:ro,z"
       - "${LOG_DIR:-./logs}:/app/logs:rw,z"
 
     healthcheck:
@@ -100,6 +166,9 @@ services:
 
     environment:
       TRACE_LOG_PAYLOADS: ${TRACE_LOG_PAYLOADS:-0}
+      TRANSLATE_PARTIAL_ENABLED: ${TRANSLATE_PARTIAL_ENABLED:-true}
+      TRANSLATE_PARTIAL_MIN_TOKENS: ${TRANSLATE_PARTIAL_MIN_TOKENS:-5}
+      TRANSLATE_PARTIAL_MIN_REQUEST_INTERVAL_MS: ${TRANSLATE_PARTIAL_MIN_REQUEST_INTERVAL_MS:-300}
       TRANSLATE_MODEL_PATH: /models/vllm
       # This box shares its GPU with other work, so vLLM's own 0.90 default
       # (baked into Dockerfile.vllm for a dedicated box) is too high here --

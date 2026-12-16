@@ -86,6 +86,10 @@ WORKDIR /build/nemo-speech
 RUN git submodule update --init llama.cpp third_party/cpp-httplib
 
 RUN STATIC=1 CC=gcc-12 CXX=g++-12 scripts/build_itn_deps.sh
+RUN bash scripts/build_sentencepiece_static.sh
+
+# Local source overrides, same paths as the nemo-speech tree (docker/nemo-overlay.md).
+COPY docker/nemo-overlay/ /build/nemo-speech/
 
 # Only pass -DCMAKE_CUDA_ARCHITECTURES when CUDA_ARCH was actually given --
 # passing it as an empty string would override ggml's own "portable default"

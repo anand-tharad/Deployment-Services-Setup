@@ -63,7 +63,7 @@ class LiveConfig:
     language: str = "hi-IN"
     sample_rate: int = 16000
     primary_blank_penalty: float = 0.0
-    retry_blank_penalty: float = 1.5
+    retry_blank_penalty: float = 1.0
 
     # Who decides a turn has ended.
     #
@@ -89,6 +89,11 @@ class LiveConfig:
     # result is emitted as-is rather than holding the turn open.
     retry_deadline_s: float = 5.0
     word_timestamps: bool = False
+
+    # PCM zeros around each turn's audio; see asr/STREAM_PADDING.md.
+    # Word timestamps include the start pad.
+    pad_start_ms: int = 160
+    pad_end_ms: int = 80
 
 
 @dataclass
@@ -126,6 +131,11 @@ class LiveSession:
         # primary saw. Cleared at every boundary, so it never grows with
         # session length.
         self._utterance_pcm = bytearray()
+        # True once the current turn has received audio (and its start pad).
+        self._turn_has_audio = False
+
+    def _silence(self, ms: int) -> bytes:
+        return bytes(2 * (self.config.sample_rate * ms // 1000))
 
     # ------------------------------------------------------------- plumbing
 
@@ -195,6 +205,9 @@ class LiveSession:
     async def push(self, pcm16: bytes) -> None:
         if self._closed or self._turn is None:
             return
+        if not self._turn_has_audio:
+            self._turn_has_audio = True
+            pcm16 = self._silence(self.config.pad_start_ms) + pcm16
         self._utterance_pcm.extend(pcm16)
         try:
             partial = await self._turn.push(pcm16)
@@ -202,8 +215,10 @@ class LiveSession:
             await self.error("primary stream failed: %s" % error)
             return
         if partial:
-            # Partials are forwarded untouched and never retried.
-            await self._send(PARTIAL, text=partial, is_final=False)
+            # Partials are forwarded untouched and never retried. Same text fields as
+            # finals: text/text_itn carry ITN when the engine applies it (no punctuation).
+            no_itn = getattr(self._turn, "partial_no_itn", None) or partial
+            await self._send(PARTIAL, text=partial, text_itn=partial, text_no_itn=no_itn, is_final=False)
 
     async def commit(self) -> None:
         """Client-forced turn boundary; the session stays open.
@@ -226,6 +241,14 @@ class LiveSession:
                          duration_s=round(time.monotonic() - self.state.started_at, 3))
 
     async def _close_turn(self) -> None:
+        if self._turn_has_audio and self.config.pad_end_ms > 0:
+            tail = self._silence(self.config.pad_end_ms)
+            self._utterance_pcm.extend(tail)
+            try:
+                await self._turn.push(tail)  # its partial, if any, is superseded by the final
+            except Rc6Unavailable as error:
+                log.warning("end pad not sent (session %s): %s", self.state.session_id, error)
+        self._turn_has_audio = False
         result = await self._turn.finish()
         audio = bytes(self._utterance_pcm)
         self._utterance_pcm.clear()

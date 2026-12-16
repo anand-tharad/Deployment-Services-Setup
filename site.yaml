@@ -1,0 +1,61 @@
+# Edit x-deployment, then run python3 deploy.py or python3 generate_env.py.
+# Relative host paths are resolved next to this file. Container paths are derived
+# from the existing read-only model and grammar mounts.
+x-deployment:
+  cuda:
+    version: "13.0.0"
+    arch: auto
+  host_gateway_address: host-gateway
+  wait_timeout_s: 1500
+
+  observability:
+    log_payloads: true
+    time_itn: true
+    log_itn_text: true
+
+  asr:
+    port: 9413
+    language: hi-IN
+    model_dir: /srv/nemotron/models
+    model: FastConformer-Transducer-BPE-Prompt-Streaming-new-1-averaged.gguf
+    nemo_speech_repo: https://github.com/anand-tharad/NeMo-Speech.cpp.git
+    nemo_speech_ref: feat/per-request-blank-penalty
+    log_dir: asr/docker/logs
+    itn:
+      enabled: true
+      grammar_dir: /srv/nemotron/itn-grammars
+      # Optional. If set, missing FAR files are exported before building.
+      source_dir: ""
+      python: python3
+    punctuation:
+      enabled: true
+      # Relative to asr.model_dir, alongside the matching tokenizer.json.
+      model: hindi-punk/model_ort_fp16.onnx
+      tokenizer: ""
+
+  translation:
+    port: 9414
+    backend: onnx
+    # false re-runs the full decoder prefix and does not load the with-past graph.
+    onnx_use_kv_cache: true
+    onnx_model_dir: /srv/translation/onnx
+    onnx_tokenizer_dir: /srv/translation/tokenizer
+    vllm_model_dir: /srv/translation/vllm
+    vllm_gpu_memory_utilization: 0.22
+    log_dir: nmt/docker/logs
+    cleanup_enabled: false
+    cleanup_url: http://host.docker.internal:5013/postprocess
+    cleanup_timeout_s: 5.0
+
+  bridge:
+    enabled: true
+    port: 9415
+    log_dir: bridge/docker/logs
+
+  gateway:
+    port: 9416
+    target_language: eng_Latn
+
+# This file is read with Docker Compose's YAML parser. The actual services are
+# defined in the existing component Compose files.
+services: {}

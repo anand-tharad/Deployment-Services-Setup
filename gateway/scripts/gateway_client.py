@@ -44,7 +44,15 @@ def pcm_from_file(path: Path) -> bytes:
         raise ValueError(f"audio file does not exist: {path}")
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        raise RuntimeError("ffmpeg is required for file input; install it and add it to PATH")
+        # A WAV already in the gateway's format needs no decoder.
+        import wave
+        try:
+            with wave.open(str(path)) as w:
+                if (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16_000, 1, 2):
+                    return w.readframes(w.getnframes())
+        except (wave.Error, EOFError):
+            pass
+        raise RuntimeError("ffmpeg is required for this file (only 16 kHz mono 16-bit WAV works without it)")
     completed = subprocess.run(
         [
             ffmpeg, "-v", "error", "-nostdin", "-i", str(path),
