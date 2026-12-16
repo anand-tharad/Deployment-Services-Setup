@@ -125,7 +125,7 @@ RUN pip3 install --no-cache-dir --break-system-packages -r /tmp/requirements.txt
 ARG ENABLE_HINDI_PUNCTUATION=0
 RUN if [ "${ENABLE_HINDI_PUNCTUATION}" = "1" ]; then \
         pip3 install --no-cache-dir --break-system-packages --only-binary=:all: \
-            onnxruntime-gpu==1.32.0 numpy tokenizers \
+            onnxruntime-gpu==1.32.0 numpy tokenizers==0.23.3 \
             nvidia-cudnn-cu13==9.26.0.51 nvidia-cublas==13.4.1.3 nvidia-cuda-runtime==13.2.86; \
     fi
 
