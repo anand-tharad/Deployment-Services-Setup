@@ -151,6 +151,7 @@ the host checks test it.
 | `--dry-run` | host checks and the plan only; nothing is copied or written |
 | `--no-deploy` | copy files and write the config, then stop (`deploy.py --check` still runs) |
 | `--root DIR` | place models somewhere other than `/srv` |
+| `--base-config site-ct2.yaml` | start from another site's settings (only paths and ports change); default `config.yaml` |
 | `--move` | move local sources instead of copying (same disk: instant) |
 | `--backend onnx --onnx-model DIR --onnx-tokenizer DIR` | ONNX translation instead of ct2 |
 | `--backend vllm --vllm-model DIR` | vLLM translation |

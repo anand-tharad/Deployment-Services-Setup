@@ -43,6 +43,6 @@ Small sample: a strong hint, not a measurement.
 ## Current state
 
 - spark-d341 runs `keep_decimal_words: true` (site-ct2.yaml), so it shows the mixed output.
-- edgexpert-d029 is deployed with the default grammar (`keep_decimal_words: false`)
-  until this is decided.
+- edgexpert-d029 runs the same settings as spark (`keep_decimal_words: true`), so it shows
+  the same mixed output until this is decided.
 - Repro: `/tmp/dec_tr.py` on spark (sends final transcripts to the translation WebSocket).

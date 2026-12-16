@@ -350,7 +350,7 @@ def to_yaml(value, indent=0):
 
 def write_site_config(path, config, command):
     text = "\n".join([
-        f"# Written by setup_server.py from config.yaml. Re-run setup_server.py, or edit",
+        f"# Written by setup_server.py. Re-run setup_server.py, or edit",
         f"# here and run: python3 deploy.py --config {path.name}",
         f"# {command}",
         "x-deployment:",
@@ -388,6 +388,8 @@ def parse_args():
     place.add_argument("--root", default="/srv", help="where models are placed (default /srv)")
     place.add_argument("--move", action="store_true", help="move local sources instead of copying")
     place.add_argument("--config-out", help="site config to write (default site-<hostname>.yaml here)")
+    place.add_argument("--base-config", default="config.yaml",
+                       help="settings to start from, e.g. site-ct2.yaml to match spark (only paths and ports change)")
 
     stack = parser.add_argument_group("stack")
     stack.add_argument("--backend", choices=("ct2", "onnx", "vllm"), default="ct2")
@@ -423,7 +425,7 @@ def parse_args():
 def main():
     sys.stdout.reconfigure(line_buffering=True)  # keep order with deploy.py output
     args = parse_args()
-    base = load_base_config(ROOT / "config.yaml") if shutil.which("docker") else None
+    base = load_base_config((ROOT / args.base_config).resolve()) if shutil.which("docker") else None
     args.cuda_version = args.cuda_version or (base["cuda"]["version"] if base else "13.0.0")
     assets = plan_assets(args)
     config_out = Path(args.config_out or ROOT / f"site-{socket.gethostname().split('.')[0]}.yaml").resolve()
