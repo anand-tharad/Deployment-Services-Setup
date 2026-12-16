@@ -193,8 +193,11 @@ def preflight(args, assets, problems):
                        f"({info.stderr.strip().splitlines()[-1] if info.stderr.strip() else ''})")
         return
     details = json.loads(info.stdout)
-    if "nvidia" not in (details.get("Runtimes") or {}):
-        problems.error("Docker has no nvidia runtime; install the NVIDIA Container Toolkit and restart docker")
+    # GPU via the nvidia runtime or via CDI specs (no runtime entry on CDI-only hosts).
+    cdi_specs = [p for d in (details.get("CDISpecDirs") or []) + ["/var/run/cdi"]
+                 for p in Path(d).glob("nvidia*.y*ml")] if details.get("CDISpecDirs") else []
+    if "nvidia" not in (details.get("Runtimes") or {}) and not cdi_specs:
+        problems.error("Docker has no nvidia runtime or nvidia CDI spec; install the NVIDIA Container Toolkit and restart docker")
     version = run(["docker", "compose", "version", "--short"])
     if version.returncode:
         problems.error("docker compose (v2 plugin) is not installed")
