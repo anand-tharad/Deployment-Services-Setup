@@ -8,9 +8,9 @@ points `asr.itn.grammar_dir` here, and so does `setup_server.py`.
 
 | File | Built from | md5 |
 |---|---|---|
-| `tokenize_and_classify.far` | NeMo-text-processing fork, working tree of 2026-12-11 15:56 (before c56c5116 / 6b28277b) | 1108143d… |
-| `verbalize.far` | fork, 2026-12-08 | 0a5faae9… |
-| `post_process.far` | fork `itn-number-context-fixes` + word fixes (hiatus, hernia; 2026-12-16) | 3a9dcc95… |
+| `tokenize_and_classify.far` | fork `itn-number-context-fixes` 75c73aeb, 2026-12-28 | 6f035440… |
+| `verbalize.far` | same commit | 7615ee3e… |
+| `post_process.far` | same commit (word fixes: 3,081 rows, see asr/WORD_FIXES.md) | 1baf54d8… |
 
 ## `keep_decimal_words/hi/` (`asr.itn.keep_decimal_words: true`)
 
@@ -20,12 +20,30 @@ them and the English ITN on final translations writes the digits. Exported with
 
 | File | Built from | md5 |
 |---|---|---|
-| `tokenize_and_classify.far` | fork `itn-number-context-fixes` + keep_decimal_words, clean export 2026-12-16 | c3d94cc4… |
-| `verbalize.far` | same as `hi/` | 0a5faae9… |
-| `post_process.far` | same as `hi/` | 3a9dcc95… |
+| `tokenize_and_classify.far` | fork `itn-number-context-fixes` 75c73aeb, `HI_ITN_KEEP_DECIMAL_WORDS=1`, 2026-12-28 | 1c3668c2… |
+| `verbalize.far` | same as `hi/` | 7615ee3e… |
+| `post_process.far` | same as `hi/` | 1baf54d8… |
 
 Against `hi/`, this classifier differs only on spoken decimals (6 of 5548
 regression phrases).
+
+## Ranges (2026-12-19)
+
+Adjacent numbers are joined by a space, not a hyphen: दस पंद्रह साल → "10 15 साल",
+not "10-15 साल". The translator misread the hyphen; with a space it writes
+"10-15 years". Year ranges spoken with से (1990 से 2000) still give 1990-2000.
+Deployed on edgexpert-d029 on 2026-12-19; the previous classifiers are in
+`~/itn-grammars-backup-20261219/` there.
+
+## 2026-12-28 (spark-d341)
+
+All six files re-exported from one commit, 75c73aeb, and deployed on spark-d341
+(spark runs `keep_decimal_words/hi/`). New since 2026-12-19: year before month
+as one date (दो हजार पच्चीस नवंबर → "2025 नवंबर", was "2000 25 नवंबर"), X टू Y
+pairs, एट्टी = 80, and word fixes: Spell-Correction rows, creatinine spellings,
+context rules (asr/WORD_FIXES.md). The previous files are in
+`~/services/Deployment-Services-Setup/.itn-grammar-backup-20261228/` on spark.
+edgexpert-d029 still runs the 2026-12-19 files.
 
 Source of truth is the fork (`anand-tharad/NeMo-text-processing`, branch
 `itn-number-context-fixes`). Export with
