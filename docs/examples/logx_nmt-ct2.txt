@@ -1,0 +1,1 @@
+{"event": "translation.backend.response", "service": "translation", "request_id": "964377a1f0f34c92aa139c4ab91a6584", "timestamp": "2026-12-24T09:41:50.437+00:00", "elapsed_ms": 33568.818, "backend": "ct2", "backend_request_id": "1dafb7409655:1:final0", "status": 200, "duration_ms": 501.934}

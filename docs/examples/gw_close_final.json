@@ -1,0 +1,11 @@
+{
+  "assessment_id": "doc-example-2",
+  "session_id": "gw-7a88b956286842f7bb26f669a6708cf5",
+  "utterance_id": 1,
+  "text": "मुझे प्रोस्टेट की प्रॉब्लम है और हर्निया की",
+  "translation": "I have a problem with my prostate and hernia.",
+  "is_final": true,
+  "raw_text": "मुझे प्रोस्टेट की प्रॉब्लम है और हर्निया की",
+  "raw_translation": "I have a problem with my prostate and hernia.",
+  "translation_status": "ok"
+}

@@ -1,0 +1,17 @@
+04:41:29  ITN: spoken decimals kept as words (/itn-grammars/keep_decimal_words)
+04:41:29  starting RC6 on 8082 (right_context=6, model=/models/FastConformer-Transducer-BPE-Prompt-Streaming-new-2.gguf)
+04:41:29  starting RC6 instance 1/2 on 8082
+04:41:29  starting RC6 instance 2/2 on 8083
+04:41:29  waiting for RC6 on 8082 to answer /ready
+[nemo-speech] serve session started
+[nemo-speech] serve session started
+[text_normalization] 3 normalizer(s) for /itn-grammars/keep_decimal_words/hi
+[asr] model=FastConformer-Transducer-BPE-Prompt-Streaming-new-2 head=rnnt backend=CUDA0
+[text_normalization] 3 normalizer(s) for /itn-grammars/keep_decimal_words/hi
+[asr] model=FastConformer-Transducer-BPE-Prompt-Streaming-new-2 head=rnnt backend=CUDA0
+04:41:31  RC6 on 8082 ready
+04:41:31  waiting for RC6 on 8083 to answer /ready
+04:41:31  RC6 on 8083 ready
+04:41:31  starting orchestrator on 8090 (language hi-IN)
+04:41:31  waiting for the orchestrator to answer /ready
+[asr] model=FastConformer-Transducer-BPE-Prompt-Streaming-new-2 head=rnnt backend=CUDA0

@@ -1,0 +1,21 @@
+  t (s)  direction and message
+     -> {"type": "session.start", "assessment_id": "doc-example-1", "lang": "hi-IN", "asr_type": "nemotron-streaming"}
+     <- {"type": "session.started", "request_id": "964377a1f0f34c92aa139c4ab91a6584", "assessment_id": "doc-example-1", "session_id": "gw-2215a10489b64d12a06053813434b499"}
+  0.00 -> binary PCM16 frames, 16 kHz mono, 100 ms each, at real-time pace (327 frames)
+  2.21 <- {"assessment_id": "doc-example-1", "session_id": "gw-2215a10489b64d12a06053813434b499", "utterance_id": 1, "text": "हाउस नंबर", "translation": "", "is_final": false}
+  3.21 <- {"assessment_id": "doc-example-1", "session_id": "gw-2215a10489b64d12a06053813434b499", "utterance_id": 1, "text": "हाउस नंबर ट्वेंटी फाइव", "translation": "House number is twenty-five.", "is_final": false}
+          ... 337 partial snapshots in all, one per ASR partial; the English preview changed 38 times ...
+ 32.70 -> {"type": "commit"}
+ 33.64 <- {
+           "assessment_id": "doc-example-1",
+           "session_id": "gw-2215a10489b64d12a06053813434b499",
+           "utterance_id": 1,
+           "text": "हाउस नंबर 25 775 बी मुर्गे पालया कोनैना अगर हरा 560017 मुझे 4 दिन से बुखार है, बहुत ज़्यादा सर्दी हो रही है, मुझे 140 डिग्री का बुखार आया हुआ है, 5 दिन से तबेद ठीक नहीं लग रही है, और भी बहुत कुछ हो रहा है, पता नहीं क्या क्या हो रहा है, बहुत परेशानी है ये पैंकल लोड़ा है ए वाई ने कुछ नहीं कह सकते।",
+           "translation": "House no.25775B Chickens rearedKonaina agar hara560017I have had a fever for 4 days. It's getting very cold. I have a fever of 140 degrees. The stomach hasn't felt right for 5 days. There's a lot more happening. I don't know what's happening. There's a lot of trouble. I've taken this packet. AY can't say anything.",
+           "is_final": true,
+           "raw_text": "हाउस नंबर ट्वेंटी फाइव सेवन सेवेंटी फाइव बी मुर्गे पालया कोनैना अगर हरा फाइव सिक्स डबल ज़ीरो वन सेवन मुझे चार दिन से बुखार है बहुत ज़्यादा सर्दी हो रही है मुझे वन फोर्टी डिग्री का बुखार आया हुआ है पांच दिन से तबेद ठीक नहीं लग रही है और भी बहुत कुछ हो रहा है पता नहीं क्या क्या हो रहा है बहुत परेशानी है ये पैंकल लोड़ा है ए वाई ने कुछ नहीं कह सकते",
+           "raw_translation": "House no.25775B Chickens rearedKonaina agar hara560017I have had a fever for 4 days. It's getting very cold. I have a fever of 140 degrees. The stomach hasn't felt right for 5 days. There's a lot more happening. I don't know what's happening. There's a lot of trouble. I've taken this packet. AY can't say anything.",
+           "translation_status": "ok"
+         }
+       -> {"type": "close"}
+ 33.67 <- {"assessment_id": "doc-example-1", "session_id": "gw-2215a10489b64d12a06053813434b499", "utterance_id": 2, "text": "", "translation": "N/A", "is_final": true, "raw_text": "", "raw_translation": "", "translation_status": "no_input"}

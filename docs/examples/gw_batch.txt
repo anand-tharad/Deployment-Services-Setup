@@ -1,0 +1,15 @@
+-> {"type": "session.start", "assessment_id": "doc-example-3", "lang": "hi-IN", "asr_type": "nemotron-batch"}
+<- {"type": "session.started", "request_id": "ea0ee0d6c5b04840aed5c1f7cb81eafe", "assessment_id": "doc-example-3", "session_id": "gw-95df68eb9cf642f1b100f942c8cc8374"}
+-> binary PCM16 frames (6.7 s of audio, sent as fast as possible)
+-> {"type": "commit"}
+<- {
+     "assessment_id": "doc-example-3",
+     "session_id": "gw-95df68eb9cf642f1b100f942c8cc8374",
+     "utterance_id": 1,
+     "text": "मुझे प्रोस्टेट की प्रॉब्लम है और हर्निया की",
+     "translation": "I have a problem with my prostate and hernia.",
+     "is_final": true,
+     "raw_text": "मुझे प्रोस्टेट की प्रॉब्लम है और हर्निया की",
+     "raw_translation": "I have a problem with my prostate and hernia.",
+     "translation_status": "ok"
+   }   (0.83 s after commit)

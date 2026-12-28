@@ -1,0 +1,24 @@
+{
+  "status": "success",
+  "uptime_s": 622780.4,
+  "rc3": {
+    "model": "/models/FastConformer-Transducer-BPE-Prompt-Streaming-new-2.gguf",
+    "right_context": 3,
+    "mode": "stream",
+    "legacy_first_chunk": false,
+    "max_concurrency": 8,
+    "warmed": true
+  },
+  "rc6": {
+    "enabled": true,
+    "mode": "stream",
+    "url": "ws://127.0.0.1:8082/v1/audio/transcriptions/realtime,ws://127.0.0.1:8083/v1/audio/transcriptions/realtime",
+    "breaker": "closed"
+  },
+  "policy": {
+    "primary": "rc6",
+    "prefer": "rc3_bp1",
+    "primary_bp": 0.0,
+    "retry_bp": 1.0
+  }
+}

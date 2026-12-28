@@ -1,0 +1,47 @@
+{
+  "device": "cuda",
+  "compute_type": "int8_float16",
+  "intra_threads": 4,
+  "replicas": 2,
+  "max_batch_size": 16,
+  "max_wait_ms": 10.0,
+  "final_beam_size": 5,
+  "preview_beam_size": 5,
+  "repetition_penalty": 1.15,
+  "no_repeat_ngram_size": 3,
+  "max_input_length": 256,
+  "max_decoding_length": 256,
+  "queued": 0,
+  "active_batches": 0,
+  "lanes": {
+    "short": {
+      "max_tokens": 64,
+      "workers": 1,
+      "queued_finals": 0,
+      "queued_previews": 0
+    },
+    "long": {
+      "max_tokens": 256,
+      "workers": 1,
+      "queued_finals": 0,
+      "queued_previews": 0
+    }
+  },
+  "chunk_previews": true,
+  "cache": {
+    "size": 4096,
+    "entries": 4096
+  },
+  "counters": {
+    "requests": 15744,
+    "batches": 11564,
+    "batches_preview": 8711,
+    "abandoned": 67,
+    "batches_final": 2853,
+    "completed": 15729,
+    "cache_miss": 15677,
+    "chunked": 1629,
+    "cache_hit": 7292
+  },
+  "model_load_s": 0.8
+}

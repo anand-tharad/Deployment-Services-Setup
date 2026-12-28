@@ -3,3 +3,9 @@ __pycache__/
 *.so
 logs/
 **/docker/.env
+
+# Documentation outputs (rebuild: docs/diagrams/make_diagrams.py, render_png.ps1, docs/build/build.js)
+docs/*.docx
+docs/diagrams/*.png
+# Raw captures; docs/examples/format_examples.py writes the trimmed copies kept in docs/examples/
+docs/examples/raw/

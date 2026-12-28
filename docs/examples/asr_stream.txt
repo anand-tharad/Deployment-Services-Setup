@@ -1,0 +1,34 @@
+  t (s)  direction and message (orchestrator /v1/realtime, no session.update: server defaults)
+  0.00 -> binary PCM16 frames, 100 ms each, at real-time pace
+  0.02 <- {"type": "session_started", "session_id": "e05c0e21a0d6", "sequence": 1, "t": 0.023, "sample_rate": 16000, "language": "hi-IN", "primary": "rc6", "mode": "stream", "endpointing": "client", "endpointing_ms": null, "request_id": "fd15a1d42f504ea19be87c5a71cd95ab"}
+  3.70 <- {"type": "partial_transcript", "session_id": "e05c0e21a0d6", "sequence": 17, "t": 3.702, "text": "हाउस नंबर 20 फाइव सेवन", "text_itn": "हाउस नंबर 20 फाइव सेवन", "text_no_itn": "हाउस नंबर ट्वेंटी फाइव सेवन", "is_final": false, "request_id": "fd15a1d42f504ea19be87c5a71cd95ab"}
+          ... 297 partial_transcript events in all ...
+ 32.70 -> {"type": "commit"}
+ 32.80 <- {
+           "type": "final_transcript",
+           "session_id": "e05c0e21a0d6",
+           "sequence": 300,
+           "t": 32.797,
+           "utterance_id": 1,
+           "text": "हाउस नंबर 25 775 बी मुर्गे पालया कोनैना अगर हरा 560017 मुझे 4 दिन से बुखार है, बहुत ज़्यादा सर्दी हो रही है, मुझे 140 डिग्री का बुखार आया हुआ है, 5 दिन से तबेद ठीक नहीं लग रही है, और भी बहुत कुछ हो रहा है, पता नहीं क्या क्या हो रहा है, बहुत परेशानी है ये पैंकल लोड़ा है ए वाई ने कुछ नहीं कह सकते।",
+           "text_no_itn": "हाउस नंबर ट्वेंटी फाइव सेवन सेवेंटी फाइव बी मुर्गे पालया कोनैना अगर हरा फाइव सिक्स डबल ज़ीरो वन सेवन मुझे चार दिन से बुखार है बहुत ज़्यादा सर्दी हो रही है मुझे वन फोर्टी डिग्री का बुखार आया हुआ है पांच दिन से तबेद ठीक नहीं लग रही है और भी बहुत कुछ हो रहा है पता नहीं क्या क्या हो रहा है बहुत परेशानी है ये पैंकल लोड़ा है ए वाई ने कुछ नहीं कह सकते",
+           "text_itn": "हाउस नंबर 25 775 बी मुर्गे पालया कोनैना अगर हरा 560017 मुझे 4 दिन से बुखार है बहुत ज़्यादा सर्दी हो रही है मुझे 140 डिग्री का बुखार आया हुआ है 5 दिन से तबेद ठीक नहीं लग रही है और भी बहुत कुछ हो रहा है पता नहीं क्या क्या हो रहा है बहुत परेशानी है ये पैंकल लोड़ा है ए वाई ने कुछ नहीं कह सकते",
+           "is_final": true,
+           "source": "rc6_bp0",
+           "retried": false,
+           "retry_s": 0.0,
+           "attempts": [
+             {
+               "source": "rc6_bp0",
+               "text": "... (= text_no_itn) ...",
+               "error": null,
+               "reused_encoding": false,
+               "elapsed_s": 0.0934
+             }
+           ],
+           "request_id": "fd15a1d42f504ea19be87c5a71cd95ab"
+         }
+       -> {"type": "close"}
+ 32.85 <- {"type": "endpoint_detected", "session_id": "e05c0e21a0d6", "sequence": 301, "t": 32.847, "utterance_id": 2, "request_id": "fd15a1d42f504ea19be87c5a71cd95ab"}
+ 32.85 <- {"type": "final_transcript", "session_id": "e05c0e21a0d6", "sequence": 302, "t": 32.851, "utterance_id": 2, "text": "", "text_no_itn": null, "text_itn": "", "is_final": true, "source": "rc3_bp0", "retried": true, "retry_s": 0.004, "attempts": [{"source": "rc6_bp0", "text": null, "error": null, "reused_encoding": false, "elapsed_s": 0.0409}, {"source": "rc3_bp0", "text": null, "error": null, "reused_encoding": false, "elapsed_s": 0.0035}, {"source": "rc3_bp1", "text": null, "error": "no captured encoding", "reused_encoding": false, "elapsed_s": 0.0}], "request_id": "fd15a1d42f504ea19be87c5a71cd95ab"}
+ 32.85 <- {"type": "session_ended", "session_id": "e05c0e21a0d6", "sequence": 303, "t": 32.851, "utterances": 2, "duration_s": 32.851, "request_id": "fd15a1d42f504ea19be87c5a71cd95ab"}

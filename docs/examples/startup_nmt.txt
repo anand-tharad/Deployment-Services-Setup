@@ -1,0 +1,8 @@
+10:27:18  starting CTranslate2 model server on 8092 (device=cuda)
+10:27:18  waiting for the model server to answer ready (timeout 1200s)
+2026-12-16 10:27:18,701 INFO translate.ct2 loading CTranslate2 model from /models/ct2 (device=cuda compute_type=int8_float16 intra=4 replicas=2)
+10:27:20  model server ready
+10:27:20  starting the translation service on 8100 (backend=ct2)
+10:27:20  waiting for the translation service to answer /health
+10:27:21  translation service ready
+10:27:21  both ready: ct2 model server on 8092 (internal), service on 8100

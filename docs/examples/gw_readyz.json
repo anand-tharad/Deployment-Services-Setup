@@ -1,0 +1,25 @@
+{
+  "status": "ready",
+  "services": {
+    "nemotron_orchestrator": {
+      "ok": true,
+      "http_status": 200,
+      "latency_ms": 18,
+      "reported_status": "success"
+    },
+    "translation_service": {
+      "ok": true,
+      "http_status": 200,
+      "latency_ms": 22,
+      "reported_status": "ok"
+    },
+    "bodhan": {
+      "ok": null,
+      "state": "disabled"
+    },
+    "hindi_batch_asr": {
+      "ok": null,
+      "state": "disabled"
+    }
+  }
+}
