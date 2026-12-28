@@ -145,6 +145,26 @@ Server `192.168.10.35`, reached through `-J user1@spark-d341`. Working directory
 
 Raw jsonl: `~/ASR_new/frame_debug_v2_blanks/{det,v1det}_s{0,80,160,160e80}.jsonl`, plus `tail30/`.
 
+## Noise instead of zeros in the pad (tested 2026-12-24, rejected)
+
+**Trigger.** A mic clip, "हाँ सुनपन रहता है", came out as हाथ on the live stack. The model says हाँ when there is no pad or only an end pad. Any zero start pad (80, 160 or 320 ms) flips it to हाथ. A white-noise start pad (−80 to −40 dBFS) or a pink one (−70 to −40) keeps हाँ.
+
+**Full set.** 6,374 clips, production image, concurrency 1, padding done by the client (`svc_client.py --pad-kind/--pad-db/--dither-lsb`) with the server pad set to 0. WER is against the production non-VAD column, on raw ASR (`text_no_itn`).
+
+| Setup | WER | Change vs zero pad, 95% CI | Clips better / worse | Blank where there is a reference |
+| --- | --- | --- | --- | --- |
+| Zero pad 160/80 (current) | 26.80 | | | 224 |
+| White noise −70 dBFS, 160/80 | 27.79 | +0.99 [+0.66, +1.33] | 490 / 727 | 250 |
+| White noise −60 dBFS, 160/80 | 27.94 | +1.15 [+0.80, +1.49] | 503 / 767 | 251 |
+| Pink noise −60 dBFS, 160/80 | 28.35 | +1.55 [+1.20, +1.92] | 547 / 887 | 263 |
+| No pad, ±1 LSB dither on the clip | 28.81 | +2.01 [+1.61, +2.41] | 767 / 1220 | 244 |
+
+The client-side zero pad reproduces the earlier server-side 160/80 run: 26.82, difference +0.02 [−0.07, +0.11].
+
+The 309 recordings in Downloads show the same mix. Noise fixes a few words (हाथ→हाँ, वयन→वजन) and breaks others (डायबिटिक पेसेंट→डेबिट पेशेंट, सामने→शाह में). See `Documents/noise_pad_downloads_2026-12-24.xlsx`.
+
+**Decision.** Keep the zero pad. The हाँ/हाथ case is a model weakness at the start of an utterance and goes to training data. Tools: `scripts/padding_repro/compare_noise_pads.py`. Raw jsonl: `~/ASR_new/padtest/` on edgexpert.
+
 ## Related, not fixed
 
 - **Malformed Devanagari, such as "निर्ोलोजी".** The BPE vocabulary has standalone halant and vowel-sign pieces; greedy RNNT doesn't constrain them, and the detokenizer joins them blindly. Rare: none in about 22k v1/v2 outputs apart from the reported clip. Fix later with a post-decode normalizer (drop a halant directly followed by a vowel sign).

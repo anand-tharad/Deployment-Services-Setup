@@ -160,6 +160,9 @@ def configure(config, base, *, for_dotenv=False):
     if not for_dotenv and itn["enabled"] and keep_decimal_words and not all(
             (keep_dir / name).is_file() for name in FAR_FILES):
         raise ValueError(f"asr.itn.keep_decimal_words needs the FAR files in {keep_dir}")
+    itn_workers = int(itn.get("workers", 3))
+    if itn_workers < 1:
+        raise ValueError("asr.itn.workers must be at least 1")
     punctuation = asr["punctuation"]
     punct_model = punct_tokenizer = ""
     if punctuation["enabled"]:
@@ -181,6 +184,7 @@ def configure(config, base, *, for_dotenv=False):
             "ITN_GRAMMARS_DIR": str(grammar_dir),
             "NEMOTRON_ITN_MODEL_DIR": "/itn-grammars" if itn["enabled"] else "",
             "NEMOTRON_ITN_KEEP_DECIMAL_WORDS": flag(keep_decimal_words),
+            "NEMOTRON_ITN_WORKERS": str(itn_workers),
             "NEMO_SPEECH_TIME_ITN": flag(observability["time_itn"]),
             "NEMO_SPEECH_LOG_ITN": flag(observability["log_itn_text"]),
             "NEMOTRON_LOG_WS_PAYLOADS": flag(observability["log_payloads"]),

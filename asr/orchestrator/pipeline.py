@@ -123,6 +123,8 @@ class Pipeline:
             right_context=config.rc3.right_context,
             endpointing=False,  # one final per upload; this is a batch endpoint
             legacy_first_chunk=config.rc3.legacy_first_chunk,
+            # Batching mixes concurrent streams (see docker/entrypoint.sh); retries must not.
+            batching=False,
             state_arena_slots=config.rc3.state_arena_slots,
             itn_model_dir=_itn_model_dir(),
         )

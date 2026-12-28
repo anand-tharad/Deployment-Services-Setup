@@ -79,7 +79,7 @@ async def send_pcm(socket, pcm: bytes, asr_type: str, chunk_ms: int) -> None:
             await asyncio.sleep(max(0, chunk_ms / 1_000 - (time.monotonic() - started)))
 
 
-async def send_microphone(socket, asr_type: str, chunk_ms: int) -> None:
+async def send_microphone(socket, asr_type: str, chunk_ms: int, save_wav=None) -> None:
     try:
         import sounddevice as sd
     except ImportError as error:
@@ -101,13 +101,23 @@ async def send_microphone(socket, asr_type: str, chunk_ms: int) -> None:
         callback=callback,
     ):
         stop = asyncio.create_task(asyncio.to_thread(input))
+        sent = bytearray()
         while not stop.done():
             try:
                 pcm = await asyncio.wait_for(queue.get(), timeout=0.1)
             except asyncio.TimeoutError:
                 continue
             await socket.send(pcm)
+            sent += pcm
         await stop
+    if save_wav:  # exactly what was sent, to replay with --file
+        import wave
+        with wave.open(str(save_wav), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16_000)
+            out.writeframes(bytes(sent))
+        print(f"saved {len(sent) / 32_000:.1f}s of microphone audio to {save_wav}", file=sys.stderr)
 
 
 async def run(args: argparse.Namespace) -> None:
@@ -130,7 +140,7 @@ async def run(args: argparse.Namespace) -> None:
             if args.file:
                 await send_pcm(socket, pcm_from_file(args.file), args.asr_type, args.chunk_ms)
             else:
-                await send_microphone(socket, args.asr_type, args.chunk_ms)
+                await send_microphone(socket, args.asr_type, args.chunk_ms, args.save_wav)
             await socket.send(json.dumps({"type": "commit"}))
             await asyncio.wait_for(final.wait(), timeout=args.timeout)
         finally:
@@ -154,6 +164,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--endpointing", action="store_true", help="also commit on detected silence")
     parser.add_argument("--chunk-ms", type=int, default=200)
+    parser.add_argument("--save-wav", type=Path, help="with --mic: also write the audio sent to this WAV")
     parser.add_argument("--timeout", type=float, default=600.0)
     return parser.parse_args()
 

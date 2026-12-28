@@ -8,7 +8,9 @@ import argparse, asyncio, json, os, time, wave
 import aiohttp
 
 FRAME = 16000 * 2 * 160 // 1000
-PAD = [0, 0]  # ms of digital silence before / after the clip
+PAD = [0, 0]  # ms of padding before / after the clip
+PAD_KIND = ["zero", -70.0]  # zero | white | pink, and the noise level in dBFS
+DITHER = [0.0]  # Gaussian dither std in int16 LSB added to the clip itself
 FIRST = 0  # bytes in the first packet (0 = same as FRAME)
 
 
@@ -18,8 +20,32 @@ def pcm(path):
         return w.readframes(w.getnframes())
 
 
+def noise(ms, rng):
+    import numpy as np
+    n = 16 * ms
+    if n == 0 or PAD_KIND[0] == "zero":
+        return bytes(2 * n)
+    x = rng.standard_normal(n)
+    if PAD_KIND[0] == "pink":  # 1/f power: shape white noise in the frequency domain
+        f = np.fft.rfftfreq(n)
+        f[0] = f[1]
+        x = np.fft.irfft(np.fft.rfft(x) / np.sqrt(f), n)
+    x *= 32768 * 10 ** (PAD_KIND[1] / 20) / np.sqrt(np.mean(x * x))
+    return np.clip(np.round(x), -32768, 32767).astype("<i2").tobytes()
+
+
+def audio(path):
+    import numpy as np, zlib
+    rng = np.random.default_rng(zlib.crc32(path.encode()))  # same noise per clip in every run
+    clip = pcm(path)
+    if DITHER[0]:
+        s = np.frombuffer(clip, "<i2").astype(np.float64) + rng.standard_normal(len(clip) // 2) * DITHER[0]
+        clip = np.clip(np.round(s), -32768, 32767).astype("<i2").tobytes()
+    return noise(PAD[0], rng) + clip + noise(PAD[1], rng)
+
+
 async def one(session, url, path, pace, timeout, extra=None):
-    data = bytes(2) * (16 * PAD[0]) + pcm(path) + bytes(2) * (16 * PAD[1])
+    data = audio(path)
     finals, events, partials, t0 = [], [], [], time.monotonic()
     async with session.ws_connect(url, timeout=aiohttp.ClientWSTimeout(ws_close=timeout), max_msg_size=0) as ws:
         await ws.send_json({"type": "session.update", "session": {
@@ -77,11 +103,15 @@ async def main():
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--pad-start-ms", type=int, default=0)
     ap.add_argument("--pad-end-ms", type=int, default=0)
+    ap.add_argument("--pad-kind", choices=["zero", "white", "pink"], default="zero")
+    ap.add_argument("--pad-db", type=float, default=-70.0, help="noise pad level, dBFS RMS")
+    ap.add_argument("--dither-lsb", type=float, default=0.0, help="Gaussian dither on the clip, int16 LSB std")
     ap.add_argument("--first-packet-ms", type=int, default=0)
     ap.add_argument("--packet-ms", type=int, default=160)
     ap.add_argument("--session", default="{}", help="JSON merged into session.update")
     a = ap.parse_args()
     PAD[0], PAD[1] = a.pad_start_ms, a.pad_end_ms
+    PAD_KIND[0], PAD_KIND[1], DITHER[0] = a.pad_kind, a.pad_db, a.dither_lsb
     global FIRST, FRAME
     FIRST = 32 * a.first_packet_ms
     FRAME = 32 * a.packet_ms

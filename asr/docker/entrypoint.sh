@@ -66,7 +66,7 @@ if [[ -n "${NEMOTRON_ITN_MODEL_DIR:-}" ]]; then
     fi
     # ITN runs on the postproc workers, each borrowing one of the pooled normalizers.
     # One per stream an instance serves, so no stream's ITN waits for another's.
-    itn_workers="${NEMOTRON_ITN_WORKERS:-10}"
+    itn_workers="${NEMOTRON_ITN_WORKERS:-3}"
     export NEMO_SPEECH_ITN_INSTANCES="${itn_workers}"
     # A per-language root loads its grammar on the first final (all pooled copies at
     # once: ~2.5 s for 10). Pointing at the server language's dir loads it at startup.

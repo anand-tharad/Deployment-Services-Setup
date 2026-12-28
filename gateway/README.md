@@ -50,7 +50,13 @@ python gateway/scripts/compare_gateways.py /path/to/folder \
   --a ws://spark-d341:9416/v1/asr --a-name spark --a-parallel 4 \
   --b ws://127.0.0.1:15020/v1/asr --b-name prod --b-parallel 1
 # -> /path/to/folder/compare_spark_vs_prod/finals_spark_vs_prod.txt
+
+# One gateway only: leave out --b.
+python gateway/scripts/compare_gateways.py /path/to/folder --a ws://127.0.0.1:15020/v1/asr --a-name prod --a-parallel 1
+# -> /path/to/folder/finals_prod/finals_prod.txt
 ```
+
+The two names must differ: each one names its output files (`<clip>_<name>.jsonl`).
 
 Keep production at `--b-parallel 1`: its onnx translator can stall on long utterances, and then its gateway sends no final (asr/TODO.md).
 

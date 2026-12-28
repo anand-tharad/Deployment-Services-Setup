@@ -160,6 +160,18 @@ The penalty stays at 1.0 (user decision). These outputs exist only because the p
 
 - [ ] **Confidence guard:** accept a fallback word only if its pre-penalty probability is at least about 0.3. Measure on the 6k set first.
 
+## Fallback retry: deadline vs turn length
+
+When RC6 returns an empty final, `live_session.py` re-decodes the whole turn with RC3 (penalty 0, then 1.0) within `retry_deadline_s` = 5 s. Past the deadline the final goes out empty. 17.6% of finals take this path (1,123 of 6,374, mostly ~3 s clips).
+
+Measured on spark-d341, 2026-12-17, RC3 `batching=False`, GB10, noise audio so the retry always runs:
+- One retry costs about 15 ms per second of audio: 60 s → 0.89 s, 180 s → 2.64 s, 300 s → 4.45 s. One retry alone reaches 5 s at about 335 s.
+- Concurrent retries run one at a time and finish together, so the cost adds: 4 × 36 s → 2.1 s, 4 × 60 s → 3.7 s, 8 × 36 s → 3.9–4.4 s. The deadline is reached at about 330 s of audio being retried at once.
+- A long retry therefore slows every short retry running beside it. Raising the deadline lets that delay grow; a final waits up to the deadline.
+
+- [ ] Decide: keep 5 s and skip the retry (or retry only the last ~30 s) for turns over ~60 s, so a long blank turn cannot push short retries past the deadline. Long blank turns are mostly silence or noise, where penalty 1.0 tends to invent words.
+- [ ] Ship RC3 `batching=False` (`asr/orchestrator/pipeline.py`). The SDK default `batching=True` mixed concurrent retries: 12 identical 3.4 s retries gave 3× "हां पुतिया बीम है।" and 9× "पुतिया बीम है।"; with `batching=False`, 12/12 identical.
+
 ## v2 commits earlier than v1
 
 - 1795837842288-956125: चढ़त → v2 **चढ़ा तो**.

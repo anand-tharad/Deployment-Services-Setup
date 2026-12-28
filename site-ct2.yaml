@@ -27,6 +27,8 @@ x-deployment:
       # true: spoken decimals stay words (grammar in keep_decimal_words/hi).
       # Known problem with mixed output: issues/2026-12-16-decimals-in-translation.md
       keep_decimal_words: true
+      # ITN normalizers per ASR process (~230 MB each once warm); 3 holds latency at 15 streams.
+      workers: 3
       # Optional. If set, missing FAR files are exported before building.
       source_dir: ""
       python: python3

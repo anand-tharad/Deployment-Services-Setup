@@ -1,10 +1,12 @@
-"""Stream every audio file in a folder to two gateways and write a side-by-side text report of the finals.
+"""Stream every audio file in a folder to two gateways (or one) and write a text report of the finals.
 
     python gateway/scripts/compare_gateways.py <folder> \
         --a ws://spark-d341:9416/v1/asr --a-name spark \
         --b ws://127.0.0.1:15020/v1/asr --b-name prod --b-parallel 1
 
-Writes <out>/<clip>_<name>.jsonl (every event) and <out>/finals_<a>_vs_<b>.txt.
+    python gateway/scripts/compare_gateways.py <folder> --a ws://127.0.0.1:15020/v1/asr --a-name prod
+
+Writes <out>/<clip>_<name>.jsonl (every event) and <out>/finals_<a>_vs_<b>.txt (finals_<a>.txt with one gateway).
 Clips already holding a final are skipped, so a rerun resumes. --report-only rebuilds the text file.
 See gateway/README.md (Comparing two gateways).
 """
@@ -110,40 +112,46 @@ def pick(clip: str, out_dir: Path, name: str) -> list[dict]:
     return [e]
 
 
-def report(clips: list[Path], out_dir: Path, a: str, b: str, urls: dict) -> Path:
-    w = max(len(a), len(b))
-    lines = [f"SIDE BY SIDE  {a} = {urls.get(a, '')}   {b} = {urls.get(b, '')}", ""]
-    totals = {"clips": 0, "same_asr": 0, a: 0, b: 0}
-    jsonl = {a: [], b: []}
+def report(clips: list[Path], out_dir: Path, names: list[str], urls: dict) -> Path:
+    """Side by side for two names; the finals alone for one."""
+    w = max(len(n) for n in names)
+    pair = len(names) == 2
+    lines = [("SIDE BY SIDE  " if pair else "FINALS  ") + "   ".join(f"{n} = {urls.get(n, '')}" for n in names), ""]
+    totals = {"clips": 0, "same_asr": 0, **{n: 0 for n in names}}
+    jsonl = {n: [] for n in names}
     for clip in (c.stem for c in clips):
-        ea, eb = pick(clip, out_dir, a), pick(clip, out_dir, b)
+        ev = {n: pick(clip, out_dir, n) for n in names}
         totals["clips"] += 1
-        for name, ev in ((a, ea), (b, eb)):
-            totals[name] += any("_note" not in e for e in ev)
-            jsonl[name] += [e for e in ev if "_note" not in e]
+        for name in names:
+            totals[name] += any("_note" not in e for e in ev[name])
+            jsonl[name] += [e for e in ev[name] if "_note" not in e]
         lines += ["=" * 100, clip, "=" * 100]
-        n = max(len(ea), len(eb))
+        n = max(len(ev[name]) for name in names)
         for k in range(n):
-            x = ea[k] if k < len(ea) else {}; y = eb[k] if k < len(eb) else {}
+            row = {name: ev[name][k] if k < len(ev[name]) else {} for name in names}
             if n > 1:
                 lines.append(f"-- utterance {k + 1}")
-            for name, e in ((a, x), (b, y)):
+            for name, e in row.items():
                 if e.get("_note"):
                     lines.append(f"{name.upper():<{w}} NOTE            : {e['_note']}")
             for field, label in (("text", "text"), ("raw_text", "raw_text"),
                                  ("translation", "translation"), ("raw_translation", "raw_translation")):
-                for name, e in ((a, x), (b, y)):
+                for name, e in row.items():
                     lines.append(f"{name.upper():<{w}} {label:<16}: {e.get(field, '')}")
-            same = bool(x.get("raw_text")) and x.get("raw_text") == y.get("raw_text")
-            totals["same_asr"] += same and k == 0
-            lines.append("same ASR (raw_text): " + ("YES" if same else "NO"))
+            if pair:
+                x, y = row.values()
+                same = bool(x.get("raw_text")) and x.get("raw_text") == y.get("raw_text")
+                totals["same_asr"] += same and k == 0
+                lines.append("same ASR (raw_text): " + ("YES" if same else "NO"))
         lines.append("")
-    lines[1:1] = [f"clips {totals['clips']}   finals: {a} {totals[a]}, {b} {totals[b]}   "
-                  f"identical ASR: {totals['same_asr']}", ""]
-    for name in (a, b):
+    summary = f"clips {totals['clips']}   finals: " + ", ".join(f"{n} {totals[n]}" for n in names)
+    if pair:
+        summary += f"   identical ASR: {totals['same_asr']}"
+    lines[1:1] = [summary, ""]
+    for name in names:
         lines += ["", "#" * 100, f"{name.upper()}  {urls.get(name, '')}  is_final JSON", "#" * 100]
         lines += [json.dumps(e, ensure_ascii=False) for e in jsonl[name]]
-    path = out_dir / f"finals_{a}_vs_{b}.txt"
+    path = out_dir / ("finals_" + "_vs_".join(names) + ".txt")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig", newline="\r\n")  # BOM + CRLF for Notepad
     return path
 
@@ -154,30 +162,35 @@ def main() -> None:
     p.add_argument("--a", required=True, help="first gateway URL")
     p.add_argument("--a-name", default="a")
     p.add_argument("--a-parallel", type=int, default=4)
-    p.add_argument("--b", required=True, help="second gateway URL")
+    p.add_argument("--b", help="second gateway URL; omit to stream to --a only")
     p.add_argument("--b-name", default="b")
     p.add_argument("--b-parallel", type=int, default=1)
-    p.add_argument("--out", type=Path, help="default: <folder>/compare_<a>_vs_<b>")
+    p.add_argument("--out", type=Path, help="default: <folder>/compare_<a>_vs_<b>, or <folder>/finals_<a> with one gateway")
     p.add_argument("--timeout", type=float, default=60, help="seconds to wait for the final after commit")
     p.add_argument("--chunk-ms", type=int, default=200)
     p.add_argument("--lang", default="hi-IN")
     p.add_argument("--force", action="store_true", help="re-run clips that already have a final")
     p.add_argument("--report-only", action="store_true")
     args = p.parse_args()
+    targets = [(args.a_name, args.a, args.a_parallel)]
+    if args.b:
+        if args.a_name == args.b_name:
+            p.error("--a-name and --b-name must differ: each names its output files")
+        targets.append((args.b_name, args.b, args.b_parallel))
+    names = [t[0] for t in targets]
 
     clips = sorted((f for f in args.folder.iterdir() if f.suffix.lower() in AUDIO), key=lambda f: f.stat().st_size)
     if not clips:
         sys.exit(f"no audio files in {args.folder}")
-    out_dir = args.out or args.folder / f"compare_{args.a_name}_vs_{args.b_name}"
+    out_dir = args.out or args.folder / (f"compare_{names[0]}_vs_{names[1]}" if args.b else f"finals_{names[0]}")
     out_dir.mkdir(parents=True, exist_ok=True)
     if not args.report_only:
         print(f"{len(clips)} clips, shortest first -> {out_dir}", flush=True)
 
-        async def both():
-            await asyncio.gather(run_target(args.a_name, args.a, clips, out_dir, args.a_parallel, args),
-                                 run_target(args.b_name, args.b, clips, out_dir, args.b_parallel, args))
-        asyncio.run(both())
-    print(report(sorted(clips, key=lambda f: f.name), out_dir, args.a_name, args.b_name, {args.a_name: args.a, args.b_name: args.b}))
+        async def run_all():
+            await asyncio.gather(*(run_target(n, url, clips, out_dir, par, args) for n, url, par in targets))
+        asyncio.run(run_all())
+    print(report(sorted(clips, key=lambda f: f.name), out_dir, names, {n: url for n, url, _ in targets}))
 
 
 if __name__ == "__main__":

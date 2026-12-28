@@ -28,6 +28,8 @@ x-deployment:
       # true: spoken decimals stay words ("टू पॉइंट वन", not 2.1) so translation reads
       # them; uses <grammar_dir>/keep_decimal_words/hi (asr/ITN.md).
       keep_decimal_words: false
+      # ITN normalizers per ASR process (~230 MB each once warm); 3 holds latency at 15 streams.
+      workers: 3
       # Optional. If set, missing FAR files are exported before building.
       source_dir: ""
       python: python3
