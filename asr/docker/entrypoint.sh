@@ -125,6 +125,13 @@ log "starting RC6 on ${RC6_PORT} (right_context=6, model=${NEMOTRON_RC3_MODEL_PA
 # With MPS, 2026-12-18, 60 sessions: p95 1.28 s on 2 processes, 0.80 s on 3, same
 # transcripts. The orchestrator sends each stream to the least-loaded instance.
 RC6_INSTANCES="${NEMOTRON_RC6_INSTANCES:-3}"
+# Streams one RC6 process can hold: its encoder keeps each stream's cache in a
+# GPU arena of this many rows, reserved at startup. The engine default, 16, made
+# the 17th concurrent stream on a process fail with "state arena is full" (the
+# orchestrator saw a dropped socket): spark-d341, 2026-12-29, 2 RC6 dropped 14 of
+# 720 streams at 40 sessions, 3 RC6 dropped 10 at 60. 64 holds the whole gateway
+# cap on one process, with room for batch requests.
+RC6_STATE_SLOTS="${NEMOTRON_RC6_STATE_SLOTS:-64}"
 rc6_urls=()
 for i in $(seq 0 $((RC6_INSTANCES - 1))); do
     port=$((RC6_PORT + i))
@@ -135,6 +142,7 @@ for i in $(seq 0 $((RC6_INSTANCES - 1))); do
         --asr.model.path="${NEMOTRON_RC3_MODEL_PATH}" \
         --asr.backend.gpu=0 \
         --asr.batching.enabled="${NEMOTRON_RC6_BATCHING:-false}" \
+        --asr.batching.state_arena_slots="${RC6_STATE_SLOTS}" \
         --asr.decoder.blank_penalty=0.0 \
         --asr.endpointing.enable=false \
         --asr.streaming.rnnt_right_context=6 \
