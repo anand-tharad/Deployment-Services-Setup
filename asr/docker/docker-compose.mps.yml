@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# CUDA MPS for the stack. deploy.py adds this file when cuda.mps.enabled is true;
+# nmt/docker/docker-compose.mps.yml attaches nmt-ct2 to the same daemon.
+#
+# One daemon serves every GPU process of the stack (the RC6 processes, the
+# orchestrator, nmt-ct2). Without MPS they take turns on the GPU; with it their
+# kernels run together. spark-d341, 2026-12-17/18: 45 sessions p95 8.3 s -> 0.58 s;
+# with 3 RC6 processes, 60 sessions p95 0.80 s.
+#
+# The daemon and its clients must run as the same user (1000:1000, the images'
+# user) and share the host IPC namespace. MPS_DIR is private to this stack, never
+# the system default, so no other GPU user attaches to this daemon.
+services:
+  mps:
+    # The ASR image, always on the host (no registry pull). The NVIDIA runtime injects
+    # nvidia-cuda-mps-control. A rebuilt image recreates the daemon; the orchestrator
+    # restarts with it (depends_on below) and deploy.py recreates nmt-ct2.
+    image: nemotron-orchestrator:latest
+    pull_policy: never
+    container_name: nemotron-mps
+    restart: unless-stopped
+    user: "1000:1000"
+    ipc: host
+    entrypoint: ["nvidia-cuda-mps-control", "-f"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      CUDA_MPS_PIPE_DIRECTORY: ${MPS_DIR:?set MPS_DIR (cuda.mps.dir)}/pipe
+      CUDA_MPS_LOG_DIRECTORY: ${MPS_DIR}/log
+    volumes:
+      - "${MPS_DIR}:${MPS_DIR}:rw,z"
+    healthcheck:
+      test: ["CMD-SHELL", "echo get_server_list | nvidia-cuda-mps-control"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
+  orchestrator:
+    ipc: host
+    environment:
+      CUDA_MPS_PIPE_DIRECTORY: ${MPS_DIR}/pipe
+      CUDA_MPS_LOG_DIRECTORY: ${MPS_DIR}/log
+    volumes:
+      - "${MPS_DIR}:${MPS_DIR}:rw,z"
+    depends_on:
+      mps:
+        condition: service_healthy
+        # A new daemon breaks the old one's clients: restart with it.
+        restart: true

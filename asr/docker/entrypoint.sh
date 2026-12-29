@@ -58,6 +58,20 @@ shutdown() {
 }
 trap 'shutdown 0' TERM INT
 
+# CUDA MPS (docker-compose.mps.yml): the stack's GPU processes share one daemon, so
+# their kernels run together instead of taking turns. Without a daemon at the pipe
+# directory CUDA silently runs without MPS, so say so.
+MPS="off"
+if [[ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ]]; then
+    if echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1; then
+        MPS="on"
+    else
+        log "WARNING: no MPS daemon answers at ${CUDA_MPS_PIPE_DIRECTORY}; GPU processes will take turns"
+    fi
+fi
+export NEMOTRON_MPS="${MPS}"
+log "MPS ${MPS}"
+
 itn_args=()
 if [[ -n "${NEMOTRON_ITN_MODEL_DIR:-}" ]]; then
     if [[ ! -d "${NEMOTRON_ITN_MODEL_DIR}" ]]; then
@@ -108,8 +122,9 @@ log "starting RC6 on ${RC6_PORT} (right_context=6, model=${NEMOTRON_RC3_MODEL_PA
 # streams-per-process sets the latency, not GPU load. Measured on spark-d341
 # (GB10), 2026-12-10, final p95 after audio end: 10 streams on 1 process 0.11 s,
 # 20 on 1 process 1.59 s, 20 over 2 processes 0.22 s, 30 over 2 processes 0.34 s.
-# The orchestrator sends each stream to the least-loaded instance.
-RC6_INSTANCES="${NEMOTRON_RC6_INSTANCES:-2}"
+# With MPS, 2026-12-18, 60 sessions: p95 1.28 s on 2 processes, 0.80 s on 3, same
+# transcripts. The orchestrator sends each stream to the least-loaded instance.
+RC6_INSTANCES="${NEMOTRON_RC6_INSTANCES:-3}"
 rc6_urls=()
 for i in $(seq 0 $((RC6_INSTANCES - 1))); do
     port=$((RC6_PORT + i))
@@ -181,7 +196,7 @@ if ! curl -fsS -m 2 "http://127.0.0.1:${ORCH_PORT}/ready" >/dev/null 2>&1; then
     exit 1
 fi
 
-log "all ready: ${RC6_INSTANCES} RC6 instance(s) from ${RC6_PORT} (internal), orchestrator on ${ORCH_PORT}"
+log "all ready: ${RC6_INSTANCES} RC6 instance(s) from ${RC6_PORT} (internal), orchestrator on ${ORCH_PORT}, MPS ${MPS}"
 
 # Return as soon as EITHER exits. `|| status=$?`, not a bare `wait -n`: under
 # `set -e` a non-zero return would otherwise terminate the script before the

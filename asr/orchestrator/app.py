@@ -126,6 +126,8 @@ async def ready():
     return {
         "status": "success",
         "uptime_s": round(time.time() - _state["started_at"], 1),
+        # docker/entrypoint.sh checks the MPS daemon at startup.
+        "mps": os.environ.get("NEMOTRON_MPS") == "on",
         **pipeline.status(),
     }
 

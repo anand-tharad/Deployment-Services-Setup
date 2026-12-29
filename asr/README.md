@@ -21,6 +21,8 @@ end-of-stream flush that invents tail words.
 | Published port and native ports | Host `9413` → orchestrator `8090`; RC6 is container-local on `8082` |
 | Language and audio | `hi-IN`; WebSocket PCM16, with `16000` Hz mono as the session default |
 | Primary and retries | `rc6` primary; streaming for both engines; fallback preference `rc3_bp1` |
+| RC6 processes | `3` (`asr.rc6_instances`), batching off, each stream to the least-loaded process; RC3 retries unbatched |
+| CUDA MPS | On (`cuda.mps`): one daemon, `nemotron-mps`, for the RC6 processes, the orchestrator and nmt-ct2 |
 | RNNT right context and penalty | RC3 `3`, RC6 `6`; first-pass blank penalty `0.0`, RC3 retry `1.0` |
 | Turn padding | `160` ms PCM zeros before and `80` ms after each turn; per-session `pad_start_ms` / `pad_end_ms` |
 | Client-controlled boundaries | `commit` finishes a turn; `close` flushes the tail; server endpointing defaults off |
@@ -56,6 +58,40 @@ docker compose --env-file asr/docker/.env -f asr/docker/docker-compose.yml up -d
 If generation leaves `CUDA_ARCH` empty, run `bash asr/docker/build.sh`
 on the GPU host before starting ASR.
 
+## RC6 processes and MPS
+
+One RC6 process decodes its streams one after another, so the number of
+streams per process sets the latency. Several processes on one GPU only take
+turns without CUDA MPS; with MPS their kernels run together. Measured on
+spark-d341 (GB10), ASR final after audio end:
+
+| Setup | Sessions | p95 |
+| --- | --- | --- |
+| 2 RC6, no MPS (2026-12-17) | 45 | 8.30 s |
+| 2 RC6, MPS (2026-12-17) | 45 | 0.58 s |
+| 2 RC6, MPS (2026-12-18, 721 clips plus background load) | 60 | 1.28 s |
+| 3 RC6, MPS (2026-12-18, same harness) | 60 | 0.80 s |
+
+Batching stays off: with it, concurrent streams change each other's words.
+3 processes give the same transcripts as 2.
+
+`deploy.py` adds `docker/docker-compose.mps.yml` when `cuda.mps.enabled` is
+true. It starts the daemon as user 1000 with `ipc: host` and a pipe directory
+private to the stack (`cuda.mps.dir`, default `/dev/shm/dss-mps`), so other GPU
+users are not attached to it. ASR starts first, and nmt-ct2 is recreated
+whenever the daemon is new. Check after a deploy:
+
+```bash
+docker logs nemotron-orchestrator 2>&1 | grep -E "MPS|all ready"   # MPS on, 3 RC6 instance(s)
+curl -fsS http://127.0.0.1:9413/ready                               # "mps": true
+docker exec nemotron-mps sh -c 'echo get_server_list | nvidia-cuda-mps-control'
+```
+
+`deploy.py` prints how many GPU processes joined the daemon: the RC6
+processes plus the orchestrator plus nmt-ct2, so 5 with the defaults. If the
+daemon stops, every process attached to it loses the GPU. Redeploy with
+`python3 deploy.py --no-build`, which restarts them in order.
+
 ## Changes that affect other settings
 
 | Change one setting | Also update or verify |
@@ -68,6 +104,8 @@ on the GPU host before starting ASR.
 | Hindi ITN rules or exported FARs | Export the matching set of FARs and restart ASR so the native runtime reloads them. See [ITN](ITN.md). |
 | Hindi-Punk FP16 model or tokenizer | Deploy matching artifacts, update the paths in config, and recreate ASR to load them. See [Hindi-Punk](PUNCTUATION.md). |
 | Observability settings | The master YAML applies the payload flag across services. See [trace settings](../common/README.md). |
+| `asr.rc6_instances` | Each process holds about 1.2 GB of GPU memory and its own ITN normalizers (`asr.itn.workers`). Re-measure latency at the gateway cap (`gateway.max_active_sessions`). |
+| `cuda.mps.enabled` / `cuda.mps.dir` | Redeploy with `deploy.py`, which also recreates nmt-ct2. The directory must be owned by uid 1000. Turning MPS off removes the daemon. |
 
 ## Retry blank penalty: 1.0
 

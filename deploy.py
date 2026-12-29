@@ -120,10 +120,18 @@ def configure(config, base, *, for_dotenv=False):
         raise ValueError("translation.onnx_use_kv_cache must be true or false")
     decode_slots = nmt.get("onnx_decode_slots", 1)
     max_sessions = gateway.get("max_active_sessions", 0)
+    max_queued = gateway.get("max_queued_sessions", 0)
+    queue_timeout = gateway.get("queue_timeout_s", 30)
     if type(decode_slots) is not int or decode_slots < 1:
         raise ValueError("translation.onnx_decode_slots must be a positive integer")
     if type(max_sessions) is not int or max_sessions < 0:
         raise ValueError("gateway.max_active_sessions must be a nonnegative integer")
+    if type(max_queued) is not int or max_queued < 0:
+        raise ValueError("gateway.max_queued_sessions must be a nonnegative integer")
+    if max_queued and not max_sessions:
+        raise ValueError("gateway.max_queued_sessions needs gateway.max_active_sessions")
+    if type(queue_timeout) not in (int, float) or queue_timeout <= 0:
+        raise ValueError("gateway.queue_timeout_s must be a positive number")
     ports = {
         "asr": int(asr["port"]), "nmt": int(nmt["port"]),
         "gateway": int(gateway["port"]),
@@ -163,6 +171,16 @@ def configure(config, base, *, for_dotenv=False):
     itn_workers = int(itn.get("workers", 3))
     if itn_workers < 1:
         raise ValueError("asr.itn.workers must be at least 1")
+    rc6_instances = asr.get("rc6_instances", 3)
+    if type(rc6_instances) is not int or rc6_instances < 1:
+        raise ValueError("asr.rc6_instances must be a positive integer")
+    mps = cuda.get("mps") or {}
+    mps_enabled = mps.get("enabled", False)
+    if not isinstance(mps_enabled, bool):
+        raise ValueError("cuda.mps.enabled must be true or false")
+    mps_dir = str(mps.get("dir", "/dev/shm/dss-mps"))
+    if mps_enabled and not Path(mps_dir).is_absolute():
+        raise ValueError("cuda.mps.dir must be an absolute host path")
     punctuation = asr["punctuation"]
     punct_model = punct_tokenizer = ""
     if punctuation["enabled"]:
@@ -185,6 +203,7 @@ def configure(config, base, *, for_dotenv=False):
             "NEMOTRON_ITN_MODEL_DIR": "/itn-grammars" if itn["enabled"] else "",
             "NEMOTRON_ITN_KEEP_DECIMAL_WORDS": flag(keep_decimal_words),
             "NEMOTRON_ITN_WORKERS": str(itn_workers),
+            "NEMOTRON_RC6_INSTANCES": str(rc6_instances),
             "NEMO_SPEECH_TIME_ITN": flag(observability["time_itn"]),
             "NEMO_SPEECH_LOG_ITN": flag(observability["log_itn_text"]),
             "NEMOTRON_LOG_WS_PAYLOADS": flag(observability["log_payloads"]),
@@ -246,7 +265,14 @@ def configure(config, base, *, for_dotenv=False):
         "GATEWAY_PORT": str(ports["gateway"]),
         "GATEWAY_TARGET_LANGUAGE": gateway["target_language"],
         "GATEWAY_MAX_ACTIVE_SESSIONS": str(max_sessions),
+        "GATEWAY_MAX_QUEUED_SESSIONS": str(max_queued),
+        "GATEWAY_QUEUE_TIMEOUT_S": str(queue_timeout),
     }
+    if mps_enabled:
+        # One MPS daemon for the stack's GPU processes (asr/docker/docker-compose.mps.yml).
+        services["asr"]["MPS_DIR"] = mps_dir
+        if profile == "ct2" and not ct2_cpu:
+            services["nmt"]["MPS_DIR"] = mps_dir
     if for_dotenv:
         services["nmt"]["COMPOSE_PROFILES"] = profile
         return profile, ports, {name: {**common, **settings} for name, settings in services.items()}, export
@@ -267,6 +293,30 @@ def wait_gateway(port, timeout):
     raise ValueError(f"Gateway readiness timed out: {url}")
 
 
+MPS_CONTAINER = "nemotron-mps"
+
+
+def container_id(name):
+    result = subprocess.run(["docker", "inspect", "--format", "{{.Id}}", name],
+                            capture_output=True, text=True, check=False)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def mps_clients():
+    """GPU processes attached to the stack's MPS daemon."""
+    def control(command):
+        return output(["docker", "exec", MPS_CONTAINER, "sh", "-c", f"echo {command} | nvidia-cuda-mps-control"])
+    return sum(len(control(f"get_client_list {pid}").split()) for pid in control("get_server_list").split())
+
+
+def prepare_mps_dir(path):
+    for sub in ("pipe", "log"):
+        (Path(path) / sub).mkdir(parents=True, exist_ok=True)
+    owner = Path(path).stat().st_uid
+    if owner != 1000:
+        raise ValueError(f"cuda.mps.dir {path} is owned by uid {owner}; the containers run as uid 1000")
+
+
 def deploy(args, env_file):
     config_path = Path(args.config).resolve()
     config = read_config(config_path, env_file)
@@ -277,6 +327,8 @@ def deploy(args, env_file):
     commands = {}
     for name, env in services.items():
         compose = compose_args(ROOT / name / "docker/docker-compose.yml", env_file)
+        if "MPS_DIR" in env:
+            compose += ["-f", str(ROOT / name / "docker/docker-compose.mps.yml")]
         if name == "nmt":
             compose += ["--profile", profile]
         commands[name] = compose
@@ -302,6 +354,10 @@ def deploy(args, env_file):
     for env in services.values():
         if "LOG_DIR" in env:
             Path(env["LOG_DIR"]).mkdir(parents=True, exist_ok=True)
+    mps_dir = services["asr"].get("MPS_DIR")
+    if mps_dir:
+        prepare_mps_dir(mps_dir)
+    mps_before = container_id(MPS_CONTAINER)
 
     if not args.no_build:
         for name, compose in commands.items():
@@ -309,12 +365,23 @@ def deploy(args, env_file):
             subprocess.run([*compose, "build"], env=services[name], check=True)
     for name, compose in commands.items():
         print(f"Starting {name}", flush=True)
-        subprocess.run(
-            [*compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", str(timeout)],
-            env=services[name], check=True,
-        )
+        up = [*compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", str(timeout)]
+        # ASR starts first and brings the MPS daemon; a new daemon breaks the old one's clients.
+        if name == "nmt" and "MPS_DIR" in services[name] and container_id(MPS_CONTAINER) != mps_before:
+            up.append("--force-recreate")
+        subprocess.run(up, env=services[name], check=True)
     wait_gateway(ports["gateway"], timeout)
     print(f"Gateway ready: ws://127.0.0.1:{ports['gateway']}/v1/asr")
+    if mps_dir:
+        expected = int(services["asr"]["NEMOTRON_RC6_INSTANCES"]) + 1 + ("MPS_DIR" in services["nmt"])
+        attached = mps_clients()
+        print(f"MPS: {attached} GPU process(es) attached, {expected} expected", flush=True)
+        if attached < expected:
+            print("WARNING: some GPU processes run outside MPS; check the ASR and NMT logs", flush=True)
+    elif mps_before:
+        # MPS switched off: the old daemon has no clients left.
+        subprocess.run(["docker", "rm", "-f", MPS_CONTAINER], check=True)
+        print(f"Removed {MPS_CONTAINER} (cuda.mps.enabled is false)", flush=True)
 
 
 def main():

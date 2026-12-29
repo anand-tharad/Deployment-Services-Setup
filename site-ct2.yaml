@@ -5,6 +5,12 @@ x-deployment:
   cuda:
     version: "13.0.0"
     arch: auto
+    # One CUDA MPS daemon for the stack's GPU processes (RC6, orchestrator, ct2), so
+    # their kernels run together instead of taking turns (asr/docker/docker-compose.mps.yml).
+    # dir is private to this stack and must be owned by uid 1000.
+    mps:
+      enabled: true
+      dir: /dev/shm/dss-mps
   host_gateway_address: host-gateway
   wait_timeout_s: 1500
 
@@ -21,6 +27,9 @@ x-deployment:
     nemo_speech_repo: https://github.com/anand-tharad/NeMo-Speech.cpp.git
     nemo_speech_ref: feat/per-request-blank-penalty
     log_dir: asr/docker/logs
+    # RC6 processes; each decodes its streams one after another. With MPS, 3 keep
+    # 60 sessions at p95 0.80 s on a GB10 (2: 1.28 s), with the same transcripts.
+    rc6_instances: 3
     itn:
       enabled: true
       grammar_dir: /srv/nemotron/itn-grammars
@@ -73,6 +82,13 @@ x-deployment:
   gateway:
     port: 9416
     target_language: eng_Latn
+    # Sessions per gateway, measured on a GB10 with MPS and 3 RC6 processes; re-measure
+    # on other GPUs. 0 leaves admission uncapped.
+    max_active_sessions: 60
+    # Sessions over the cap wait (first come, first served) up to queue_timeout_s, then
+    # get server_busy. 0 rejects them at once.
+    max_queued_sessions: 60
+    queue_timeout_s: 30
 
 # This file is read with Docker Compose's YAML parser. The actual services are
 # defined in the existing component Compose files.

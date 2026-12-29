@@ -24,6 +24,7 @@ import re
 import time
 import uuid
 import wave
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,11 @@ class Settings:
     endpointing_ms: int = int(os.getenv("GATEWAY_ENDPOINTING_MS", "800"))
     target_language: str = os.getenv("GATEWAY_TARGET_LANGUAGE", "eng_Latn")
     max_active_sessions: int = int(os.getenv("GATEWAY_MAX_ACTIVE_SESSIONS", "0"))
+    # Sessions over max_active_sessions wait, first come first served, up to
+    # queue_timeout_s; what they send meanwhile is kept and replayed once they
+    # are admitted. 0: no queue, a session over the cap is rejected at once.
+    max_queued_sessions: int = int(os.getenv("GATEWAY_MAX_QUEUED_SESSIONS", "0"))
+    queue_timeout_s: float = float(os.getenv("GATEWAY_QUEUE_TIMEOUT_S", "30"))
     # How long a streaming final transcript waits for its translation before
     # the gateway sends it anyway, with an empty translation and
     # translation_status "timeout". The transcript must never be held hostage
@@ -81,13 +87,129 @@ class Settings:
 
 
 SETTINGS = Settings()
-if SETTINGS.max_active_sessions < 0:
-    raise ValueError("GATEWAY_MAX_ACTIVE_SESSIONS must be >= 0")
+if SETTINGS.max_active_sessions < 0 or SETTINGS.max_queued_sessions < 0:
+    raise ValueError("GATEWAY_MAX_ACTIVE_SESSIONS and GATEWAY_MAX_QUEUED_SESSIONS must be >= 0")
+if SETTINGS.queue_timeout_s <= 0:
+    raise ValueError("GATEWAY_QUEUE_TIMEOUT_S must be > 0")
 if min(SETTINGS.final_translation_timeout_s, SETTINGS.batch_translation_timeout_s,
        SETTINGS.close_drain_timeout_s) <= 0:
     raise ValueError("GATEWAY_FINAL_TRANSLATION_TIMEOUT_S, GATEWAY_BATCH_TRANSLATION_TIMEOUT_S and "
                      "GATEWAY_CLOSE_DRAIN_TIMEOUT_S must be > 0")
-_active_sessions = 0
+# What one queued session may send before it is admitted (about 8 min of PCM16).
+QUEUE_HOLD_BYTES = 16 * 1024 * 1024
+
+
+class Admission:
+    """Session cap with a first-come-first-served wait queue (one event loop, no locks)."""
+
+    def __init__(self, limit: int, max_queued: int) -> None:
+        self.limit = limit
+        self.max_queued = max_queued if limit else 0
+        self.active = 0
+        self.waiting: deque[asyncio.Future] = deque()
+
+    def try_enter(self) -> bool:
+        if not self.limit or (self.active < self.limit and not self.waiting):
+            self.active += 1
+            return True
+        return False
+
+    def can_queue(self) -> bool:
+        return len(self.waiting) < self.max_queued
+
+    def enqueue(self) -> asyncio.Future:
+        ticket = asyncio.get_running_loop().create_future()
+        self.waiting.append(ticket)
+        return ticket
+
+    def leave(self, ticket: asyncio.Future) -> None:
+        """A queued session gives up. A slot granted to it meanwhile is passed on."""
+        if ticket.done() and not ticket.cancelled():
+            self.release()
+            return
+        ticket.cancel()
+        try:
+            self.waiting.remove(ticket)
+        except ValueError:
+            pass
+
+    def release(self) -> None:
+        self.active -= 1
+        while self.waiting and self.active < self.limit:
+            ticket = self.waiting.popleft()
+            if not ticket.done():
+                self.active += 1
+                ticket.set_result(None)
+
+
+ADMISSION = Admission(SETTINGS.max_active_sessions, SETTINGS.max_queued_sessions)
+
+
+class QueuedSocket:
+    """The client socket, replaying first what arrived while the session was queued."""
+
+    def __init__(self, socket: WebSocket, held: deque, pending: asyncio.Task | None) -> None:
+        self._socket = socket
+        self._held = held
+        self._pending = pending
+
+    async def receive(self) -> dict[str, Any]:
+        if self._held:
+            return self._held.popleft()
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            return await pending
+        return await self._socket.receive()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._socket, name)
+
+
+async def _wait_in_queue(socket: WebSocket) -> tuple[str, deque, asyncio.Task | None]:
+    """Wait for a session slot while keeping what the client sends.
+
+    Returns ("admitted", held messages, a receive still in flight), or
+    ("timeout" | "hold_full" | "gone", ...) after leaving the queue.
+    """
+    ticket = ADMISSION.enqueue()
+    held: deque = deque()
+    held_bytes = 0
+    receive: asyncio.Task | None = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SETTINGS.queue_timeout_s
+    outcome = "timeout"
+    try:
+        while True:
+            if receive is None:
+                receive = asyncio.ensure_future(socket.receive())
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            done, _ = await asyncio.wait({ticket, receive}, timeout=remaining,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if receive in done:
+                try:
+                    message = receive.result()
+                except Exception:
+                    message = {"type": "websocket.disconnect"}
+                receive = None
+                if message.get("type") == "websocket.disconnect":
+                    outcome = "gone"
+                    break
+                held.append(message)
+                held_bytes += len(message.get("bytes") or b"") + len(message.get("text") or "")
+                if held_bytes > QUEUE_HOLD_BYTES:
+                    outcome = "hold_full"
+                    break
+            if ticket in done:
+                return "admitted", held, receive
+    except asyncio.CancelledError:
+        ADMISSION.leave(ticket)
+        raise
+    ADMISSION.leave(ticket)
+    if receive is not None:
+        receive.cancel()
+    return outcome, held, None
 # Sockets to the ASR and translation services: no client keepalive pings.
 # websockets' default (ping every 20 s, close if no pong within 20 s) drops a
 # live session whenever an upstream is busy rather than dead; seen on
@@ -754,6 +876,13 @@ async def readyz() -> JSONResponse:
         {
             "status": "ready" if required_ok else "not_ready",
             "services": services,
+            "sessions": {
+                "active": ADMISSION.active,
+                "queued": len(ADMISSION.waiting),
+                "max_active": ADMISSION.limit,
+                "max_queued": ADMISSION.max_queued,
+                "queue_timeout_s": SETTINGS.queue_timeout_s,
+            },
         },
         status_code=200 if required_ok else 503,
     )
@@ -761,7 +890,6 @@ async def readyz() -> JSONResponse:
 
 @app.websocket("/v1/asr")
 async def asr_gateway(socket: WebSocket) -> None:
-    global _active_sessions
     await socket.accept()
     public: PublicSession | None = None
     spool: PcmSpool | None = None
@@ -771,16 +899,29 @@ async def asr_gateway(socket: WebSocket) -> None:
         if opening.get("type") != "session.start":
             raise ProtocolError("the first message must be type=session.start")
         public = _start_session(opening)
-        limit = SETTINGS.max_active_sessions
-        if limit and _active_sessions >= limit:
-            observe("gateway.session_rejected", active_sessions=_active_sessions, max_active_sessions=limit)
-            await socket.send_json({
-                "type": "error", "code": "server_busy", "message": "Gateway is at session capacity",
-                "request_id": current_request_id(),
-            })
-            await socket.close(code=1013)
-            return
-        _active_sessions += 1
+        if not ADMISSION.try_enter():
+            outcome = "queue_full"
+            queued_at = time.monotonic()
+            if ADMISSION.can_queue():
+                observe("gateway.session_queued", position=len(ADMISSION.waiting) + 1,
+                        active_sessions=ADMISSION.active, session_id=public.session_id)
+                outcome, held, pending = await _wait_in_queue(socket)
+            waited_ms = round((time.monotonic() - queued_at) * 1000)
+            if outcome == "gone":
+                observe("gateway.session_left_queue", waited_ms=waited_ms, session_id=public.session_id)
+                return
+            if outcome != "admitted":
+                observe("gateway.session_rejected", reason=outcome, waited_ms=waited_ms,
+                        active_sessions=ADMISSION.active, queued_sessions=len(ADMISSION.waiting),
+                        max_active_sessions=ADMISSION.limit, max_queued_sessions=ADMISSION.max_queued)
+                await socket.send_json({
+                    "type": "error", "code": "server_busy", "message": "Gateway is at session capacity",
+                    "request_id": current_request_id(),
+                })
+                await socket.close(code=1013)
+                return
+            observe("gateway.session_admitted", waited_ms=waited_ms, session_id=public.session_id)
+            socket = QueuedSocket(socket, held, pending)  # type: ignore[assignment]
         admitted = True
         _event_log(
             "session_started",
@@ -827,7 +968,7 @@ async def asr_gateway(socket: WebSocket) -> None:
         await _send_error(socket, public, "gateway processing failed: " + str(error))
     finally:
         if admitted:
-            _active_sessions -= 1
+            ADMISSION.release()
         if spool:
             spool.cleanup()
         if admitted and public:

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Attaches nmt-ct2 to the stack's CUDA MPS daemon (asr/docker/docker-compose.mps.yml).
+# deploy.py adds this file when cuda.mps.enabled is true and ct2 runs on the GPU,
+# starts ASR (and the daemon) first, and recreates nmt-ct2 when the daemon changed.
+services:
+  nmt-ct2:
+    ipc: host
+    environment:
+      CUDA_MPS_PIPE_DIRECTORY: ${MPS_DIR:?set MPS_DIR (cuda.mps.dir)}/pipe
+      CUDA_MPS_LOG_DIRECTORY: ${MPS_DIR}/log
+    volumes:
+      - "${MPS_DIR}:${MPS_DIR}:rw,z"

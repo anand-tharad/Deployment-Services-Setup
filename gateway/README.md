@@ -75,7 +75,27 @@ in `gateway/docker/.env`, then run
 | Session input language | Clients supply `lang` in `session.start`. Use a language supported by ASR and by the deployed translation backend. |
 | Alternate batch backend | Configure the gateway process's `BODHAN_ENABLED`/`BODHAN_URL` or `HI_ENABLED`/`HI_ASR_URL` before selecting it from a client. Pass additional runtime variables to the gateway container explicitly when using Compose. |
 | Payload logging | Enable `observability.log_payloads` in master YAML to see events across services. A gateway-only toggle shows only gateway-side traffic. See [observability](../common/README.md). |
-Set `gateway.max_active_sessions` in the master YAML to cap active
-`/v1/asr` sessions per gateway process. The default is `0` (uncapped).
-At capacity the gateway sends an error with code `server_busy` and closes
-with WebSocket code `1013`. Direct backend connections bypass this limit.
+## Session cap and queue
+
+`gateway.max_active_sessions` caps active `/v1/asr` sessions per gateway
+process: `60` in the shipped YAML (GB10 with MPS and 3 RC6 processes; re-measure
+on other GPUs), `0` for uncapped. A session over the cap waits in a queue, first
+come first served, for up to `gateway.queue_timeout_s` (30 s) and gets
+`session.started` when a slot frees. Whatever it sends meanwhile (audio,
+`commit`, `close`) is kept, up to 16 MiB, and replayed in order once admitted.
+No new message type is sent while it waits.
+
+At most `gateway.max_queued_sessions` (60) wait. One more than that, a session
+still waiting at the timeout, or one past the 16 MiB hold gets an error with
+code `server_busy` and close code `1013`. `0` turns the queue off. `/readyz`
+reports `sessions` (active, queued and the limits), and the logs record
+`gateway.session_queued`, `session_admitted` (with `waited_ms`),
+`session_rejected` (with the reason) and `session_left_queue`. Direct backend
+connections bypass the cap.
+
+```bash
+# Behaviour check against a gateway started with a small cap (see the script's docstring):
+python3 tests/test_gateway_queue.py --url http://127.0.0.1:9416 --wav sample.wav
+# Load: 60 sessions at real-time pace, end-to-end latency and queue waits.
+python3 gateway/scripts/load_test.py --url ws://127.0.0.1:9416/v1/asr --clips clips/ --sessions 60 --out run.jsonl
+```
