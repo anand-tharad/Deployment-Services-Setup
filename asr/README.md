@@ -105,7 +105,7 @@ daemon stops, every process attached to it loses the GPU. Redeploy with
 | Hindi-Punk FP16 model or tokenizer | Deploy matching artifacts, update the paths in config, and recreate ASR to load them. See [Hindi-Punk](PUNCTUATION.md). |
 | Observability settings | The master YAML applies the payload flag across services. See [trace settings](../common/README.md). |
 | `asr.rc6_instances` | Each process holds about 1.2 GB of GPU memory and its own ITN normalizers (`asr.itn.workers`). Re-measure latency at the gateway cap (`gateway.max_active_sessions`). |
-| `cuda.mps.enabled` / `cuda.mps.dir` | Redeploy with `deploy.py`, which also recreates nmt-ct2. The directory must be owned by uid 1000. Turning MPS off removes the daemon. |
+| `cuda.mps.enabled` / `cuda.mps.dir` | Redeploy with `deploy.py`, which also recreates nmt-ct2. `deploy.py` makes the directory sticky and world-writable; the daemon creates `pipe/` and `log/` in it as uid 1000, and a `pipe/` or `log/` left by another user stops the deploy. Turning MPS off removes the daemon. |
 
 ## Retry blank penalty: 1.0
 

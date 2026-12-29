@@ -22,7 +22,8 @@ services:
     restart: unless-stopped
     user: "1000:1000"
     ipc: host
-    entrypoint: ["nvidia-cuda-mps-control", "-f"]
+    # MPS_DIR is world-writable (deploy.py); pipe/ and log/ are created here, as uid 1000.
+    entrypoint: ["sh", "-c", "mkdir -p \"$$CUDA_MPS_PIPE_DIRECTORY\" \"$$CUDA_MPS_LOG_DIRECTORY\" && exec nvidia-cuda-mps-control -f"]
     deploy:
       resources:
         reservations:
