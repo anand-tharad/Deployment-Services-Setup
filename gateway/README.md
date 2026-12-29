@@ -93,6 +93,12 @@ reports `sessions` (active, queued and the limits), and the logs record
 `session_rejected` (with the reason) and `session_left_queue`. Direct backend
 connections bypass the cap.
 
+Measured on spark-d341, 2026-12-29 (3 RC6, MPS; 720 clips at real-time pace,
+translation included): 60 sessions, end-to-end p95 1.00 s; 70 sessions against
+the cap of 60, queue wait p95 1.4 s (max 1.9 s), end-to-end p95 0.88 s, no
+session rejected. `tests/test_gateway_queue.py` passed against a gateway with a
+cap of 2, a queue of 3 and a 20 s timeout.
+
 ```bash
 # Behaviour check against a gateway started with a small cap (see the script's docstring):
 python3 tests/test_gateway_queue.py --url http://127.0.0.1:9416 --wav sample.wav

@@ -22,6 +22,7 @@ end-of-stream flush that invents tail words.
 | Language and audio | `hi-IN`; WebSocket PCM16, with `16000` Hz mono as the session default |
 | Primary and retries | `rc6` primary; streaming for both engines; fallback preference `rc3_bp1` |
 | RC6 processes | `3` (`asr.rc6_instances`), batching off, each stream to the least-loaded process; RC3 retries unbatched |
+| Streams per RC6 process | `64` (`NEMOTRON_RC6_STATE_SLOTS`, image default); the engine default of 16 failed the 17th stream |
 | CUDA MPS | On (`cuda.mps`): one daemon, `nemotron-mps`, for the RC6 processes, the orchestrator and nmt-ct2 |
 | RNNT right context and penalty | RC3 `3`, RC6 `6`; first-pass blank penalty `0.0`, RC3 retry `1.0` |
 | Turn padding | `160` ms PCM zeros before and `80` ms after each turn; per-session `pad_start_ms` / `pad_end_ms` |
@@ -88,9 +89,34 @@ docker exec nemotron-mps sh -c 'echo get_server_list | nvidia-cuda-mps-control'
 ```
 
 `deploy.py` prints how many GPU processes joined the daemon: the RC6
-processes plus the orchestrator plus nmt-ct2, so 5 with the defaults. If the
-daemon stops, every process attached to it loses the GPU. Redeploy with
-`python3 deploy.py --no-build`, which restarts them in order.
+processes plus the orchestrator plus nmt-ct2, so 5 with the defaults.
+
+If the daemon restarts or its server dies, every process attached to it loses
+the GPU while the containers still answer their health checks. The ASR and NMT
+entrypoints therefore watch the MPS server they joined and stop their container
+when it changes; the restart policy brings them back on the new server. On
+spark-d341 (2026-12-29) both were serving again about 15 s after a daemon
+restart, with no manual step.
+
+Each RC6 process holds at most `NEMOTRON_RC6_STATE_SLOTS` streams (64): the
+engine keeps every stream's encoder cache in a GPU arena of that many rows,
+reserved at startup (about 0.5 GB per process for 64 rows). With the engine
+default of 16, the 17th stream on a process failed with "state arena is full",
+which the orchestrator reported as `primary stream failed: ConnectionClosedError`.
+
+Measured on spark-d341, 2026-12-29, with bodhan-asr-service sharing the GPU:
+720 clips (mean 5.1 s) at real-time pace, ASR final after audio end.
+
+| Setup | Sessions | p95 | max | Failed streams |
+| --- | --- | --- | --- | --- |
+| 2 RC6, no MPS, 16 slots (release v2) | 40 | 0.30 s | 1.19 s | 14 |
+| 2 RC6, no MPS, 16 slots (release v2) | 60 | 1.33 s | 30.2 s | 16 |
+| 3 RC6, MPS, 16 slots | 60 | 0.26 s | 1.44 s | 10 |
+| 3 RC6, MPS, 64 slots | 60 | 0.22 s | 0.72 s | 0 |
+| 3 RC6, MPS, 64 slots | 70 | 0.26 s | 0.62 s | 0 |
+
+Transcripts were identical for all 720 clips between release v2 at 5 sessions
+and this setup at 5, 50, 60 and 70 sessions.
 
 ## Changes that affect other settings
 
@@ -104,7 +130,7 @@ daemon stops, every process attached to it loses the GPU. Redeploy with
 | Hindi ITN rules or exported FARs | Export the matching set of FARs and restart ASR so the native runtime reloads them. See [ITN](ITN.md). |
 | Hindi-Punk FP16 model or tokenizer | Deploy matching artifacts, update the paths in config, and recreate ASR to load them. See [Hindi-Punk](PUNCTUATION.md). |
 | Observability settings | The master YAML applies the payload flag across services. See [trace settings](../common/README.md). |
-| `asr.rc6_instances` | Each process holds about 1.2 GB of GPU memory and its own ITN normalizers (`asr.itn.workers`). Re-measure latency at the gateway cap (`gateway.max_active_sessions`). |
+| `asr.rc6_instances` | Each process holds about 1.7 GB of GPU memory with 64 stream slots, and its own ITN normalizers (`asr.itn.workers`). Re-measure latency at the gateway cap (`gateway.max_active_sessions`); keep processes × `NEMOTRON_RC6_STATE_SLOTS` above it. |
 | `cuda.mps.enabled` / `cuda.mps.dir` | Redeploy with `deploy.py`, which also recreates nmt-ct2. `deploy.py` makes the directory sticky and world-writable; the daemon creates `pipe/` and `log/` in it as uid 1000, and a `pipe/` or `log/` left by another user stops the deploy. Turning MPS off removes the daemon. |
 
 ## Retry blank penalty: 1.0
