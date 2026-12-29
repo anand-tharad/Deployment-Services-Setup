@@ -7,8 +7,8 @@ x-deployment:
     arch: auto
     # One CUDA MPS daemon for the stack's GPU processes (RC6, orchestrator, ct2), so
     # their kernels run together instead of taking turns (asr/docker/docker-compose.mps.yml).
-    # dir is private to this stack; deploy.py makes it world-writable (sticky) for the
-    # containers' uid 1000, which creates pipe/ and log/ in it.
+    # dir is private to this stack; the daemon container repairs its owner and mode at
+    # every start (also after a reboot empties /dev/shm), then runs as uid 1000.
     mps:
       enabled: true
       dir: /dev/shm/dss-mps

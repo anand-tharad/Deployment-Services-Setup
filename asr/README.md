@@ -77,7 +77,8 @@ Batching stays off: with it, concurrent streams change each other's words.
 3 processes give the same transcripts as 2.
 
 `deploy.py` adds `docker/docker-compose.mps.yml` when `cuda.mps.enabled` is
-true. It starts the daemon as user 1000 with `ipc: host` and a pipe directory
+true. It starts the daemon as user 1000 (after a short root step that repairs
+the directory) with `ipc: host` and a pipe directory
 private to the stack (`cuda.mps.dir`, default `/dev/shm/dss-mps`), so other GPU
 users are not attached to it. ASR starts first, and nmt-ct2 is recreated
 whenever the daemon is new. Check after a deploy:
@@ -93,10 +94,24 @@ processes plus the orchestrator plus nmt-ct2, so 5 with the defaults.
 
 If the daemon restarts or its server dies, every process attached to it loses
 the GPU while the containers still answer their health checks. The ASR and NMT
-entrypoints therefore watch the MPS server they joined and stop their container
-when it changes; the restart policy brings them back on the new server. On
-spark-d341 (2026-12-29) both were serving again about 15 s after a daemon
-restart, with no manual step.
+entrypoints therefore watch the MPS daemon and server they joined and stop their
+container on evidence that either changed: a new control pipe (new daemon), the
+same daemon listing another server, or a daemon silent for a minute. One slow or
+failed query does not stop anything. The restart policy brings them back on the
+new server. A container that started without MPS (no daemon within 60 s) runs
+without it and restarts to join once the daemon answers.
+
+Measured on spark-d341, 2026-12-29 (3 RC6, MPS):
+
+| Event | What happened | Serving again |
+| --- | --- | --- |
+| `docker restart nemotron-mps` | both clients saw a new control pipe after 17-20 s and restarted once | NMT 21 s, ASR 35 s |
+| daemon frozen 25 s (`docker pause`) | queries timed out; no restart | at once |
+| reboot: `/dev/shm/dss-mps` gone, clients started 10 s before the daemon | daemon repaired the directory; clients joined it | about 15 s, MPS on |
+| daemon stopped | clients restarted once and ran without MPS | about 2 min (60 s wait for the daemon) |
+| daemon started again | clients restarted to join it | 30 s, MPS on |
+
+Transcripts of the creatinine check clips were unchanged after each event.
 
 Each RC6 process holds at most `NEMOTRON_RC6_STATE_SLOTS` streams (64): the
 engine keeps every stream's encoder cache in a GPU arena of that many rows,
@@ -131,7 +146,7 @@ and this setup at 5, 50, 60 and 70 sessions.
 | Hindi-Punk FP16 model or tokenizer | Deploy matching artifacts, update the paths in config, and recreate ASR to load them. See [Hindi-Punk](PUNCTUATION.md). |
 | Observability settings | The master YAML applies the payload flag across services. See [trace settings](../common/README.md). |
 | `asr.rc6_instances` | Each process holds about 1.7 GB of GPU memory with 64 stream slots, and its own ITN normalizers (`asr.itn.workers`). Re-measure latency at the gateway cap (`gateway.max_active_sessions`); keep processes × `NEMOTRON_RC6_STATE_SLOTS` above it. |
-| `cuda.mps.enabled` / `cuda.mps.dir` | Redeploy with `deploy.py`, which also recreates nmt-ct2. `deploy.py` makes the directory sticky and world-writable; the daemon creates `pipe/` and `log/` in it as uid 1000, and a `pipe/` or `log/` left by another user stops the deploy. Turning MPS off removes the daemon. |
+| `cuda.mps.enabled` / `cuda.mps.dir` | Redeploy with `deploy.py`, which also recreates nmt-ct2. The daemon container starts as root, makes the directory sticky and world-writable and gives `pipe/` and `log/` to uid 1000, then runs as uid 1000; so a reboot, which empties `/dev/shm`, needs no manual step. Turning MPS off removes the daemon. |
 
 ## Retry blank penalty: 1.0
 
