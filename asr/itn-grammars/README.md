@@ -43,7 +43,7 @@ as one date (दो हजार पच्चीस नवंबर → "2025 �
 pairs, एट्टी = 80, and word fixes: Spell-Correction rows, creatinine spellings,
 context rules (asr/WORD_FIXES.md). The previous files are in
 `~/services/Deployment-Services-Setup/.itn-grammar-backup-20261228/` on spark.
-edgexpert-d029 still runs the 2026-12-19 files.
+edgexpert-d029 has run them since 2026-12-29: its checkout mounts this directory.
 
 Source of truth is the fork (`anand-tharad/NeMo-text-processing`, branch
 `itn-number-context-fixes`). Export with

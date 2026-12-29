@@ -170,7 +170,7 @@ Measured on spark-d341, 2026-12-17, RC3 `batching=False`, GB10, noise audio so t
 - A long retry therefore slows every short retry running beside it. Raising the deadline lets that delay grow; a final waits up to the deadline.
 
 - [ ] Decide: keep 5 s and skip the retry (or retry only the last ~30 s) for turns over ~60 s, so a long blank turn cannot push short retries past the deadline. Long blank turns are mostly silence or noise, where penalty 1.0 tends to invent words.
-- [ ] Ship RC3 `batching=False` (`asr/orchestrator/pipeline.py`). The SDK default `batching=True` mixed concurrent retries: 12 identical 3.4 s retries gave 3× "हां पुतिया बीम है।" and 9× "पुतिया बीम है।"; with `batching=False`, 12/12 identical.
+- [x] Ship RC3 `batching=False` (`asr/orchestrator/pipeline.py`). In production since 2026-12-29. The SDK default `batching=True` mixed concurrent retries: 12 identical 3.4 s retries gave 3× "हां पुतिया बीम है।" and 9× "पुतिया बीम है।"; with `batching=False`, 12/12 identical.
 
 ## v2 commits earlier than v1
 
