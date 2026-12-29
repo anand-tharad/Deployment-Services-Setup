@@ -71,28 +71,58 @@ shutdown() {
 trap 'shutdown 0' TERM INT
 
 
-# CUDA MPS watchdog (docker-compose.mps.yml). When the stack's MPS server is
-# replaced (daemon restarted, or the server died after a client fault), every GPU
-# process here loses the GPU but the container still looks healthy. Seen on
-# spark-d341, 2026-12-29: after a daemon restart all requests failed and RC3 hung
-# in a CUDA abort. Exit instead, so the restart policy attaches to the new server.
-mps_server() { echo get_server_list | nvidia-cuda-mps-control 2>/dev/null | head -1; }
+# CUDA MPS watchdog (docker-compose.mps.yml). When the stack's MPS daemon or server
+# is replaced, every GPU process here loses the GPU but the container still looks
+# healthy (spark-d341, 2026-12-29: all requests failed, RC3 hung in a CUDA abort).
+# Exit instead, so the restart policy attaches to the new one. Only evidence stops
+# the container: a new control pipe (new daemon), the same daemon listing another
+# server, or a daemon silent for a minute. One slow or failed query does not.
+mps_query() {  # the daemon's first server; fails when the daemon does not answer
+    local out
+    out="$(echo get_server_list | timeout 5 nvidia-cuda-mps-control 2>/dev/null)" || return 1
+    printf '%s\n' "${out%%$'\n'*}"
+}
+mps_daemon() { stat -c '%i.%W' "${CUDA_MPS_PIPE_DIRECTORY}/control" 2>/dev/null || true; }
 mps_wait() {
     for _ in $(seq 1 60); do
-        echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1 && return 0
+        mps_query >/dev/null && return 0
         sleep 1
     done
     return 1
 }
 mps_watch() {
-    local first="$1" now
+    local server="$1" daemon="$2" now silent=0
     while sleep 10; do
-        now="$(mps_server)"
-        [[ "${now}" == "${first}" ]] && continue
-        sleep 3  # one failed query is not a new server
-        now="$(mps_server)"
-        if [[ "${now}" != "${first}" ]]; then
-            log "MPS server changed (${first} -> ${now:-none}); stopping the container"
+        if [[ "$(mps_daemon)" != "${daemon}" ]]; then
+            sleep 3
+            if [[ "$(mps_daemon)" != "${daemon}" ]]; then
+                log "MPS daemon replaced or gone; stopping the container"
+                return 1
+            fi
+        fi
+        if ! now="$(mps_query)"; then
+            silent=$((silent + 1))
+            if (( silent >= 6 )); then
+                log "MPS daemon silent for a minute; stopping the container"
+                return 1
+            fi
+            continue
+        fi
+        silent=0
+        [[ "${now}" == "${server}" ]] && continue
+        sleep 3
+        now="$(mps_query)" || continue
+        if [[ "${now}" != "${server}" ]]; then
+            log "MPS server changed (${server} -> ${now:-none}); stopping the container"
+            return 1
+        fi
+    done
+}
+# Started without MPS while it is configured (daemon still starting): join it once it answers.
+mps_join_late() {
+    while sleep 30; do
+        if mps_query >/dev/null && sleep 3 && mps_query >/dev/null; then
+            log "MPS daemon answers now; restarting to join it"
             return 1
         fi
     done
@@ -245,10 +275,18 @@ if ! curl -fsS -m 2 "http://127.0.0.1:${ORCH_PORT}/ready" >/dev/null 2>&1; then
 fi
 
 log "all ready: ${RC6_INSTANCES} RC6 instance(s) from ${RC6_PORT} (internal), orchestrator on ${ORCH_PORT}, MPS ${MPS}"
-MPS_SERVER="$(mps_server)"
-if [[ "${MPS}" == "on" && -n "${MPS_SERVER}" ]]; then
-    log "watching MPS server ${MPS_SERVER}"
-    mps_watch "${MPS_SERVER}" &
+if [[ "${MPS}" == "on" ]]; then
+    MPS_SERVER="$(mps_query || true)"
+    MPS_DAEMON="$(mps_daemon)"
+    if [[ -n "${MPS_SERVER}" && -n "${MPS_DAEMON}" ]]; then
+        log "watching MPS server ${MPS_SERVER}"
+        mps_watch "${MPS_SERVER}" "${MPS_DAEMON}" &
+        pids+=($!)
+    else
+        log "WARNING: MPS is on but the daemon lists no server; not watching it"
+    fi
+elif [[ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ]]; then
+    mps_join_late &
     pids+=($!)
 fi
 

@@ -9,8 +9,9 @@
 # with 3 RC6 processes, 60 sessions p95 0.80 s.
 #
 # The daemon and its clients must run as the same user (1000:1000, the images'
-# user) and share the host IPC namespace. MPS_DIR is private to this stack, never
-# the system default, so no other GPU user attaches to this daemon.
+# user; the daemon drops to it after repairing MPS_DIR) and share the host IPC
+# namespace. MPS_DIR is private to this stack, never the system default, so no
+# other GPU user attaches to this daemon.
 services:
   mps:
     # The ASR image, always on the host (no registry pull). The NVIDIA runtime injects
@@ -20,10 +21,12 @@ services:
     pull_policy: never
     container_name: nemotron-mps
     restart: unless-stopped
-    user: "1000:1000"
+    # Starts as root only to repair MPS_DIR: after a reboot /dev/shm is empty and Docker
+    # re-creates the bind source as root 0755, which uid 1000 cannot write (spark-d341,
+    # 2026-12-29: the daemon restarted 63 times). Then runs as 1000:1000.
+    user: "0:0"
     ipc: host
-    # MPS_DIR is world-writable (deploy.py); pipe/ and log/ are created here, as uid 1000.
-    entrypoint: ["sh", "-c", "mkdir -p \"$$CUDA_MPS_PIPE_DIRECTORY\" \"$$CUDA_MPS_LOG_DIRECTORY\" && exec nvidia-cuda-mps-control -f"]
+    entrypoint: ["sh", "-c", "mkdir -p \"$$CUDA_MPS_PIPE_DIRECTORY\" \"$$CUDA_MPS_LOG_DIRECTORY\" && chown 1000:1000 \"$$CUDA_MPS_PIPE_DIRECTORY\" \"$$CUDA_MPS_LOG_DIRECTORY\" && chmod 1777 \"$$MPS_DIR\" && exec setpriv --reuid=1000 --regid=1000 --clear-groups nvidia-cuda-mps-control -f"]
     deploy:
       resources:
         reservations:
@@ -35,10 +38,12 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       CUDA_MPS_PIPE_DIRECTORY: ${MPS_DIR:?set MPS_DIR (cuda.mps.dir)}/pipe
       CUDA_MPS_LOG_DIRECTORY: ${MPS_DIR}/log
+      MPS_DIR: ${MPS_DIR}
     volumes:
       - "${MPS_DIR}:${MPS_DIR}:rw,z"
     healthcheck:
-      test: ["CMD-SHELL", "echo get_server_list | nvidia-cuda-mps-control"]
+      # As the daemon's user, like its clients.
+      test: ["CMD", "setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "sh", "-c", "echo get_server_list | nvidia-cuda-mps-control"]
       interval: 10s
       timeout: 5s
       start_period: 5s

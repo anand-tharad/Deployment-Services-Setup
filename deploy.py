@@ -315,17 +315,12 @@ def mps_clients(containers):
 
 
 def prepare_mps_dir(path):
-    """A sticky, world-writable directory; the daemon (uid 1000) makes pipe/ and log/ in it."""
+    """Create the MPS directory. The daemon container (root until it drops to uid 1000)
+    sets its mode and the owner of pipe/ and log/ at every start, also after a reboot."""
     root = Path(path)
     root.mkdir(parents=True, exist_ok=True)
     if root.stat().st_uid == os.getuid():
         root.chmod(0o1777)
-    elif not root.stat().st_mode & 0o002:
-        raise ValueError(f"cuda.mps.dir {path} must be writable by uid 1000, the containers' user")
-    for sub in ("pipe", "log"):
-        owner = (root / sub).stat().st_uid if (root / sub).exists() else 1000
-        if owner != 1000:
-            raise ValueError(f"{root / sub} belongs to uid {owner}, not 1000 (the containers' user); remove it")
 
 
 def deploy(args, env_file):
