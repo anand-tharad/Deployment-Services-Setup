@@ -302,11 +302,16 @@ def container_id(name):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def mps_clients():
-    """GPU processes attached to the stack's MPS daemon."""
-    def control(command):
-        return output(["docker", "exec", MPS_CONTAINER, "sh", "-c", f"echo {command} | nvidia-cuda-mps-control"])
-    return sum(len(control(f"get_client_list {pid}").split()) for pid in control("get_server_list").split())
+def mps_clients(containers):
+    """GPU processes of these containers that run as MPS clients (type M+C in nvidia-smi).
+
+    The daemon cannot list them itself: their PIDs are in other PID namespaces.
+    """
+    pids = set()
+    for name in containers:
+        pids.update(output(["docker", "top", name, "-eo", "pid"]).split()[1:])
+    table = re.findall(r"^\|\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\S+)\s", output(["nvidia-smi"]), re.M)
+    return sum(1 for pid, kind in table if pid in pids and "M" in kind), sum(1 for pid, _ in table if pid in pids)
 
 
 def prepare_mps_dir(path):
@@ -379,9 +384,10 @@ def deploy(args, env_file):
     wait_gateway(ports["gateway"], timeout)
     print(f"Gateway ready: ws://127.0.0.1:{ports['gateway']}/v1/asr")
     if mps_dir:
-        expected = int(services["asr"]["NEMOTRON_RC6_INSTANCES"]) + 1 + ("MPS_DIR" in services["nmt"])
-        attached = mps_clients()
-        print(f"MPS: {attached} GPU process(es) attached, {expected} expected", flush=True)
+        containers = ["nemotron-orchestrator"] + ([f"nmt-{profile}"] if "MPS_DIR" in services["nmt"] else [])
+        expected = int(services["asr"]["NEMOTRON_RC6_INSTANCES"]) + len(containers)
+        attached, on_gpu = mps_clients(containers)
+        print(f"MPS: {attached} of {on_gpu} GPU processes are MPS clients, {expected} expected", flush=True)
         if attached < expected:
             print("WARNING: some GPU processes run outside MPS; check the ASR and NMT logs", flush=True)
     elif mps_before:
