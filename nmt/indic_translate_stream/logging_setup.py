@@ -38,7 +38,9 @@ def configure(level: str = "INFO", json_logs: bool = False, service: str | None 
         dss_logging = None
     if dss_logging is not None and service:
         # Per-utterance engine lines go to the trace file; the main log gets one final per utterance.
-        dss_logging.setup(service, trace_only=("uvicorn.error", "uvicorn.access", "translate.engine"))
+        dss_logging.setup(service, trace_only=("uvicorn.error", "uvicorn.access", "translate.engine"),
+                          trace_messages=(("translate.service", "translation session "),
+                                          ("translate.service", "translation client disconnected")))
         return
     handler = logging.StreamHandler(sys.stderr)
     if json_logs:

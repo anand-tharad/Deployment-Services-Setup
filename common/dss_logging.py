@@ -28,6 +28,8 @@ _service = "unknown"
 
 def bind(**fields):
     """Session fields for every later line of this task (and tasks it starts)."""
+    if isinstance(fields.get("assessment_utterance"), str) and fields["assessment_utterance"].isdigit():
+        fields["assessment_utterance"] = int(fields["assessment_utterance"])  # from a header
     _context.set({**_context.get(), **{k: v for k, v in fields.items() if v is not None}})
 
 
@@ -121,11 +123,13 @@ def _gzip(path):
 
 
 class _Channel(logging.Filter):
-    """main: lines marked channel=main, warnings and errors, and plain lines of loggers not in trace_only."""
+    """main: lines marked channel=main, warnings and errors, and plain lines of loggers not in
+    trace_only whose message does not start with a trace_messages prefix of that logger."""
 
-    def __init__(self, trace_only):
+    def __init__(self, trace_only, trace_messages=()):
         super().__init__()
         self.trace_only = tuple(trace_only)
+        self.trace_messages = tuple(trace_messages)
 
     def filter(self, rec):
         if rec.levelno >= logging.WARNING:
@@ -135,7 +139,9 @@ class _Channel(logging.Filter):
             return channel == "main"
         if getattr(rec, "observation", None) is not None:
             return False
-        return not rec.name.startswith(self.trace_only)
+        if rec.name.startswith(self.trace_only):
+            return False
+        return not any(rec.name == name and rec.getMessage().startswith(prefix) for name, prefix in self.trace_messages)
 
 
 class _Context(logging.Filter):
@@ -147,12 +153,16 @@ class _Context(logging.Filter):
         return True
 
 
-def setup(service, *, log_dir=None, trace_only=("uvicorn.error", "uvicorn.access")):
+# Per-request client lines: trace only (health checks are GET and stay in the main log).
+TRACE_MESSAGES = (("httpx", "HTTP Request: POST"),)
+
+
+def setup(service, *, log_dir=None, trace_only=("uvicorn.error", "uvicorn.access"), trace_messages=()):
     """Console (main lines, stdout) plus the two daily files when LOG_DIR is writable."""
     global _service
     _service = service
     formatter = _Formatter()
-    main = _Channel(trace_only)
+    main = _Channel(trace_only, TRACE_MESSAGES + tuple(trace_messages))
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(formatter)
     console.addFilter(main)

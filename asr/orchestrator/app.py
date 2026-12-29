@@ -407,7 +407,7 @@ async def realtime(socket: WebSocket):
             await session.close()
         with contextlib.suppress(Exception):
             await socket.close()
-        observe("asr.websocket.close", main=close_reason != "client_close", reason=close_reason,
+        observe("asr.websocket.close", main=close_reason not in ("client_close", "client_disconnect"), reason=close_reason,
                 audio_bytes=audio_bytes, audio_frames=audio_frames,
                 session_id=session.state.session_id if session is not None else None)
         for message, count in errors.items():

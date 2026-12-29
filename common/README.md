@@ -44,8 +44,9 @@ Gateway, ASR and translation write the same JSON line format through
     stretch without new text (`from_t`, `to_t`, number of partials), one
     `final` per utterance with text, raw text, translation and status, each
     error message once plus `error_repeated` counts, queue events, and
-    warnings. Health-check and other library lines (for example httpx) stay
-    here too.
+    warnings. Health-check lines (httpx `GET`) and start-up lines stay here;
+    per-request lines (httpx `POST`, translation session open and
+    disconnect, ASR close on a normal disconnect) go to the trace log only.
   - `<service>-trace-YYYY-MM-DD.jsonl`, the **trace** log: every line,
     including each message sent and received in full. Always on, for looking
     into a single session.
