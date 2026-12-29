@@ -428,9 +428,15 @@ async def translate(payload: TranslateRequest, request: Request):
 
 
 def main() -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    try:
+        import dss_logging  # common/dss_logging.py
+        dss_logging.setup("translation-model", trace_only=("uvicorn.error", "uvicorn.access", "translate.ct2.engine"))
+        log_config = None
+    except ImportError:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+        log_config = uvicorn.config.LOGGING_CONFIG
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8090")),
-                log_level="info", access_log=False)
+                log_level="info", access_log=False, log_config=log_config)
     return 0
 
 

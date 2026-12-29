@@ -4,7 +4,8 @@ This module is imported by the services. Run its tests from the deployment root:
 
     python3 -m unittest discover -s common -p test_asr_observability.py
 
-Use TRACE_LOG_PAYLOADS=1 on a service to include JSON message bodies.
+Use TRACE_LOG_PAYLOADS=1 on a service to include JSON message bodies. With dss_logging
+(common/dss_logging.py) these lines go to the trace log; main=True ones also to the main log.
 """
 
 import inspect
@@ -17,6 +18,15 @@ import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+
+try:
+    import dss_logging
+except ImportError:  # images that copy only this file (bridge)
+    dss_logging = None
+
+# Session fields the gateway passes on, so ASR and translation lines carry them too.
+CONTEXT_HEADERS = {"assessment_id": "X-Assessment-ID", "session_id": "X-Gateway-Session",
+                   "language": "X-Language", "assessment_utterance": "X-Assessment-Utterance"}
 
 
 @dataclass(frozen=True)
@@ -37,7 +47,13 @@ def trace_headers():
     trace = _trace.get()
     if trace is None:
         return {}
-    return {"X-Request-ID": trace.request_id, "X-Request-Received-At": trace.received_at}
+    headers = {"X-Request-ID": trace.request_id, "X-Request-Received-At": trace.received_at}
+    if dss_logging is not None:
+        for key, header in CONTEXT_HEADERS.items():
+            value = dss_logging.context().get(key)
+            if value is not None and _identifier.fullmatch(str(value)):
+                headers[header] = str(value)
+    return headers
 
 
 def connect_traced(connect, url, **kwargs):
@@ -57,7 +73,9 @@ def payload_logging_enabled():
     return os.environ.get("TRACE_LOG_PAYLOADS") == "1"
 
 
-def observe(event, *, payload=None, **fields):
+def observe(event, *, payload=None, main=False, **fields):
+    """A transport line; the full message goes in when payloads are on, or always with dss_logging
+    (its trace file is the place for them)."""
     trace = _trace.get()
     if trace is None:
         return
@@ -65,14 +83,22 @@ def observe(event, *, payload=None, **fields):
         "event": event,
         "service": trace.service,
         "request_id": trace.request_id,
-        "request_received_at": trace.received_at,
-        "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         "elapsed_ms": round((time.monotonic() - trace.started_at) * 1000, 3),
         **fields,
     }
-    if payload is not None and payload_logging_enabled():
+    if dss_logging is not None:
+        # session_id in every line is the gateway session; a service's own id keeps its own name.
+        own = record.get("session_id")
+        bound = dss_logging.context().get("session_id")
+        if own is not None and bound is not None and own != bound:
+            record["service_session_id"] = record.pop("session_id")
+    else:
+        record["request_received_at"] = trace.received_at
+        record["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    if payload is not None and (payload_logging_enabled() or dss_logging is not None):
         record["payload"] = payload
-    _logger.info("%s", json.dumps(record, ensure_ascii=False), extra={"observation": record})
+    _logger.info("%s", event if dss_logging else json.dumps(record, ensure_ascii=False),
+                 extra={"observation": record, "channel": "main" if main else "trace"})
 
 
 def _decode_json(data):
@@ -83,10 +109,12 @@ def _decode_json(data):
 
 
 class TransportObservability:
-    def __init__(self, app, *, service, perimeter=False):
+    def __init__(self, app, *, service, perimeter=False, main_types=()):
         self.app = app
         self.service = service
         self.perimeter = perimeter
+        # Outgoing message types that also get a compact line in the main log.
+        self.main_types = set(main_types)
 
     async def __call__(self, scope, receive, send):
         protocol = scope["type"]
@@ -107,7 +135,12 @@ class TransportObservability:
             except (ValueError, UnicodeError):
                 pass
         token = _trace.set(Trace(request_id, received_at, time.monotonic(), self.service))
-        log_payloads = payload_logging_enabled()
+        if dss_logging is not None:
+            dss_logging.bind(request_id=request_id)
+            if not self.perimeter:
+                dss_logging.bind(**{key: headers.get(header.lower().encode(), b"").decode("utf-8", "ignore") or None
+                                    for key, header in CONTEXT_HEADERS.items()})
+        log_payloads = payload_logging_enabled() or dss_logging is not None
         json_request = b"application/json" in headers.get(b"content-type", b"")
         request_body = bytearray()
         response_body = bytearray()
@@ -158,6 +191,10 @@ class TransportObservability:
                     if isinstance(payload, dict) else {}
                 )
                 observe("websocket.send", payload=payload, **fields)
+                if isinstance(payload, dict) and payload.get("type") in self.main_types:
+                    observe(str(payload["type"]).replace("_", ".", 1), main=True,
+                            **{k: v for k, v in payload.items()
+                               if k not in ("type", "session_id", "sequence") and isinstance(v, (str, int, float, bool))})
             elif kind == "websocket.close":
                 close_code = message.get("code", close_code)
             elif kind == "http.response.body" and log_payloads and json_response:

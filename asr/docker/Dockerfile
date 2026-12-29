@@ -147,6 +147,8 @@ COPY orchestrator/app.py orchestrator/audio.py orchestrator/config.py \
      orchestrator/live_session.py orchestrator/pipeline.py \
      orchestrator/nemo_sdk.py orchestrator/rc6_client.py orchestrator/engines.py \
      /app/orchestrator/
+# Shared log format and daily files (common/dss_logging.py).
+COPY --from=observability dss_logging.py /app/orchestrator/dss_logging.py
 
 COPY docker/entrypoint.sh /app/docker-entrypoint.sh
 

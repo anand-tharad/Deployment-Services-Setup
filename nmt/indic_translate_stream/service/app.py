@@ -58,7 +58,8 @@ from ..logging_setup import configure as configure_logging
 log = logging.getLogger("translate.service")
 
 app = FastAPI(title="indic-translate-stream", version="0.1.0")
-app.add_middleware(TransportObservability, service="translation")
+app.add_middleware(TransportObservability, service="translation",
+                   main_types=("translation_session_started", "translation_final", "translation_error"))
 _state: dict[str, Any] = {"config": None, "backend": None}
 
 
@@ -265,7 +266,7 @@ def _open(config: Config, session: dict, emit) -> TranslationEngine:
 
 def main(argv: Optional[list[str]] = None) -> int:
     config = Config.load(argv if argv is not None else sys.argv[1:], section="service")
-    configure_logging(config.service.log_level, config.service.json_logs)
+    configure_logging(config.service.log_level, config.service.json_logs, service="translation")
     _state["config"] = config
     # A standalone, easily-grepped line -- the backend is buried in the full
     # JSON dump below too, but "grep backend" on a long-running log's

@@ -26,6 +26,10 @@ services:
     ports:
       - "${GATEWAY_PORT:-9416}:5020"
 
+    # Daily main and trace logs (common/dss_logging.py), kept forever.
+    volumes:
+      - "${LOG_DIR:-./logs}:/app/logs:rw,z"
+
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5020/healthz"]

@@ -50,12 +50,20 @@ from hindi_punctuation import HindiPunctuation
 from live_session import LiveConfig, LiveSession
 from pipeline import Pipeline
 
+try:
+    import dss_logging  # common/dss_logging.py, copied in by the Dockerfile
+except ImportError:
+    dss_logging = None
+
 log = logging.getLogger("orchestrator")
 
 _state = {"config": None, "pipeline": None, "punctuation": None, "started_at": 0.0}
 
 
 def _configure_logging(level: str, json_logs: bool) -> None:
+    if dss_logging is not None:
+        dss_logging.setup("asr")
+        return
     handler = logging.StreamHandler(sys.stderr)
     if json_logs:
         class JsonFormatter(logging.Formatter):
@@ -214,20 +222,50 @@ async def realtime(socket: WebSocket):
     audio_bytes = audio_frames = 0
     session = None
     close_reason = "error"
+    errors: dict[str, int] = {}
+    if dss_logging is not None:
+        # The gateway passes its session fields as headers (common/asr_observability.py).
+        dss_logging.bind(request_id=request_id, **{
+            key: socket.headers.get(header) or None for key, header in (
+                ("assessment_id", "x-assessment-id"), ("session_id", "x-gateway-session"),
+                ("language", "x-language"), ("assessment_utterance", "x-assessment-utterance"))})
+        payload_logging = True  # full messages go to the trace file only
 
-    def observe(kind: str, **fields) -> None:
+    def observe(kind: str, main: bool = False, **fields) -> None:
         record = {
             "event": kind,
             "service": "asr",
             "request_id": request_id,
-            "request_received_at": received_at,
-            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "elapsed_ms": round((time.monotonic() - started_at) * 1000, 3),
             **fields,
         }
+        if dss_logging is not None:
+            # session_id is the gateway's session; this service's own id keeps its own name.
+            own = record.pop("session_id", None) or (session.state.session_id if session is not None else None)
+            if own is not None:
+                record["service_session_id"] = own
+            log.info("%s", kind, extra={"observation": record, "channel": "main" if main else "trace"})
+            return
+        record["request_received_at"] = received_at
+        record["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         if session is not None:
             record.setdefault("session_id", session.state.session_id)
         log.info("%s", json.dumps(record, ensure_ascii=False), extra={"observation": record})
+
+    def observe_main(event: dict, metrics: dict) -> None:
+        """Compact main-log line for session start/end, each final, and each error message once."""
+        kind = event["type"]
+        if kind == "final_transcript":
+            observe("final", main=True, **{k: event.get(k) for k in (
+                "utterance_id", "t", "text", "text_no_itn", "source", "retried", "retry_s", "attempts")}, **metrics)
+        elif kind in ("session_started", "session_ended"):
+            observe("session.start" if kind == "session_started" else "session.end", main=True,
+                    **{k: v for k, v in event.items() if k not in ("type", "session_id", "request_id", "sequence")})
+        elif kind == "error":
+            message = str(event.get("message"))
+            errors[message] = errors.get(message, 0) + 1
+            if errors[message] == 1:
+                observe("error", main=True, message=message)
 
     async def send(event: dict, **metrics) -> None:
         event = {**event, "request_id": request_id}
@@ -239,6 +277,8 @@ async def realtime(socket: WebSocket):
         if payload_logging:
             fields["payload"] = event
         observe("asr.websocket.send", **fields)
+        if dss_logging is not None:
+            observe_main(event, metrics)
 
     await socket.accept(headers=[(b"x-request-id", request_id.encode("ascii"))])
     observe("asr.websocket.accept", path=socket.url.path)
@@ -367,8 +407,12 @@ async def realtime(socket: WebSocket):
             await session.close()
         with contextlib.suppress(Exception):
             await socket.close()
-        observe("asr.websocket.close", reason=close_reason, audio_bytes=audio_bytes, audio_frames=audio_frames,
+        observe("asr.websocket.close", main=close_reason != "client_close", reason=close_reason,
+                audio_bytes=audio_bytes, audio_frames=audio_frames,
                 session_id=session.state.session_id if session is not None else None)
+        for message, count in errors.items():
+            if count > 1:
+                observe("error_repeated", main=True, message=message, count=count)
 
 
 def main() -> int:

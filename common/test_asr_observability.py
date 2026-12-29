@@ -7,6 +7,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+import asr_observability
 from asr_observability import TransportObservability, current_request_id, trace_headers
 
 
@@ -40,6 +41,13 @@ class TransportTracingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current_request_id(), "")
 
     async def test_full_payload_logging_is_opt_in(self):
+        # Without dss_logging (the bridge image); with it, payloads always go to the trace file.
+        await self._payloads(None, {"0": False, "1": True})
+
+    async def test_payloads_always_with_dss_logging(self):
+        await self._payloads(asr_observability.dss_logging, {"0": True, "1": True})
+
+    async def _payloads(self, dss_logging, expected):
         event = {"type": "partial_transcript", "text": "नमस्ते", "sequence": 2}
 
         async def app(scope, receive, send):
@@ -50,12 +58,14 @@ class TransportTracingTest(unittest.IsolatedAsyncioTestCase):
 
         middleware = TransportObservability(app, service="bridge")
         for setting in ("0", "1"):
-            with patch.dict("os.environ", {"TRACE_LOG_PAYLOADS": setting}), self.assertLogs(
+            with patch.dict("os.environ", {"TRACE_LOG_PAYLOADS": setting}), patch.object(
+                asr_observability, "dss_logging", dss_logging
+            ), self.assertLogs(
                 "service.observability"
             ) as logs:
                 await middleware({"type": "websocket", "path": "/v1/realtime"}, None, discard)
             sent = next(
                 record.observation for record in logs.records if record.observation["event"] == "websocket.send"
             )
-            self.assertEqual(sent.get("payload"), event if setting == "1" else None)
+            self.assertEqual(sent.get("payload"), event if expected[setting] else None)
             self.assertEqual(sent["sequence"], 2)

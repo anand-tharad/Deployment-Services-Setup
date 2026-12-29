@@ -62,6 +62,7 @@ if [[ "${1:-}" == "--plain" ]]; then
     exec docker build -f docker/Dockerfile --build-arg "CUDA_ARCH=${CUDA_ARCH}" \
         --build-arg "CUDA_VERSION=${CUDA_VERSION:-13.0.0}" \
         --build-arg "ENABLE_HINDI_PUNCTUATION=${ENABLE_HINDI_PUNCTUATION:-0}" \
+        --build-context observability=../common \
         -t nemotron-orchestrator:latest .
 fi
 

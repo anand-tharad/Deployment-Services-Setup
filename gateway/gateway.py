@@ -35,6 +35,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from asr_observability import TransportObservability, connect_traced, current_request_id, observe, trace_headers
+import dss_logging
 
 
 LOG = logging.getLogger("asr_gateway")
@@ -232,7 +233,83 @@ class ProtocolError(ValueError):
 
 
 def _event_log(event: str, **fields: Any) -> None:
-    observe(event, **fields)
+    observe(event, main=True, **fields)
+
+
+# The app opens one session per utterance, so utterance_id is 1 in each; this counts the
+# sessions of an assessment (since the gateway started; entries idle a day are dropped).
+_ASSESSMENT_UTTERANCES: dict[str, tuple[int, float]] = {}
+
+
+def _next_assessment_utterance(assessment_id: str) -> int:
+    now = time.monotonic()
+    for key, (_, seen) in list(_ASSESSMENT_UTTERANCES.items()):
+        if now - seen > 86_400:
+            del _ASSESSMENT_UTTERANCES[key]
+    count = _ASSESSMENT_UTTERANCES.get(assessment_id, (0, 0.0))[0] + 1
+    _ASSESSMENT_UTTERANCES[assessment_id] = (count, now)
+    return count
+
+
+class SessionLog:
+    """Main-log lines of one session: partials only when the text changes, one no_change line per
+    stretch without new text, one final line per utterance, each error message once."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.span: dict[int, list[Any]] = {}  # utterance -> [text, from_t, to_t, repeats]
+        self.partials = self.quiet = self.finals = 0
+        self.errors: dict[str, int] = {}
+        self.asr_final: dict[int, dict[str, Any]] = {}
+
+    def partial(self, utterance_id: int, t: Any, text: str) -> None:
+        span = self.span.get(utterance_id)
+        if span is not None and span[0] == text:
+            span[2], span[3] = t, span[3] + 1
+            return
+        self.close_span(utterance_id)
+        self.span[utterance_id] = [text, t, t, 0]
+        if text:
+            self.partials += 1
+            _event_log("partial", utterance_id=utterance_id, t=t, text=text)
+
+    def close_span(self, utterance_id: int) -> None:
+        span = self.span.pop(utterance_id, None)
+        if span is not None and (span[3] or not span[0]):
+            self.quiet += 1
+            _event_log("no_change", utterance_id=utterance_id, from_t=span[1], to_t=span[2],
+                       partials=span[3] + 1, text=span[0])
+
+    def final_from_asr(self, utterance_id: int, event: dict[str, Any]) -> None:
+        self.close_span(utterance_id)
+        self.asr_final[utterance_id] = {
+            "t": event.get("t"), "source": event.get("source"), "retried": event.get("retried"),
+            "received": time.monotonic(),
+        }
+
+    def final(self, utterance_id: int, body: dict[str, Any], *, tail_after_close: bool) -> None:
+        self.finals += 1
+        asr = self.asr_final.pop(utterance_id, {})
+        received = asr.pop("received", None)
+        fields = {k: body.get(k) for k in ("text", "raw_text", "translation", "translation_status", "translation_error")}
+        _event_log("final", utterance_id=utterance_id, **fields, **asr,
+                   translation_ms=round((time.monotonic() - received) * 1000) if received else None,
+                   **({"tail_after_close": True} if tail_after_close else {}))
+
+    def error(self, message: str) -> None:
+        self.errors[message] = self.errors.get(message, 0) + 1
+        if self.errors[message] == 1:
+            observe("error", main=True, message=message)
+
+    def end(self, utterances: int) -> None:
+        for span in list(self.span):
+            self.close_span(span)
+        for message, count in self.errors.items():
+            if count > 1:
+                observe("error_repeated", main=True, message=message, count=count)
+        _event_log("session.end", utterances=utterances, finals=self.finals, partials_logged=self.partials,
+                   no_change_spans=self.quiet, errors=sum(self.errors.values()),
+                   duration_s=round(time.monotonic() - self.started, 3))
 
 
 def _require_identifier(value: Any, name: str) -> str:
@@ -299,6 +376,7 @@ class PublicSession:
     endpointing: bool
     next_utterance_id: int = 1
     active_utterance_id: int | None = None
+    log: SessionLog | None = None
 
     def active(self) -> int:
         if self.active_utterance_id is None:
@@ -524,12 +602,13 @@ async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) 
             body["translation_error"] = error_detail
         await socket.send_json(body)
         _event_log(
-            "batch_complete",
-            assessment_id=public.assessment_id,
-            session_id=public.session_id,
+            "final",
             utterance_id=utterance_id,
             asr_type=public.asr_type,
-            language=public.language,
+            text=body.get("text"),
+            raw_text=body.get("raw_text"),
+            translation=translation,
+            translation_status=status,
             elapsed_s=round(time.monotonic() - started, 3),
         )
         public.finish_active()
@@ -606,7 +685,7 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
             if utterance_id in finalized:
                 if status == "ok":
                     # The fallback already went out; one final per utterance.
-                    observe("gateway.translation_late", utterance_id=utterance_id)
+                    observe("gateway.translation_late", main=True, utterance_id=utterance_id)
                 return
             finalized.add(utterance_id)
             timer = deadlines.pop(utterance_id, None)
@@ -626,16 +705,10 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                 body["translation_error"] = error
             await socket.send_json(body)
             if status != "ok":
-                observe("gateway.translation_fallback", mode="stream", utterance_id=utterance_id,
-                        translation_status=status, error=error)
-            _event_log(
-                "stream_final",
-                assessment_id=public.assessment_id,
-                session_id=public.session_id,
-                utterance_id=utterance_id,
-                language=public.language,
-                translation_status=status,
-            )
+                observe("gateway.translation_fallback", main=status != "no_input", mode="stream",
+                        utterance_id=utterance_id, translation_status=status, error=error)
+            if public.log:
+                public.log.final(utterance_id, body, tail_after_close=closing and not body.get("text"))
 
         async def flush_pending(status: str, reason: str) -> None:
             for utterance_id in list(deadlines):
@@ -646,7 +719,7 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
             if not translation_up:
                 return
             translation_up = False
-            observe("gateway.translation_down", error=reason)
+            observe("gateway.translation_down", main=True, error=reason)
             await flush_pending("unavailable", reason)
 
         async def to_translator(message: dict[str, Any]) -> None:
@@ -681,7 +754,7 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
-                    observe("gateway.drain_timeout")
+                    observe("gateway.drain_timeout", main=True)
                     await flush_pending("timeout", "translation did not finish before the session closed")
                     return
                 for task in done:
@@ -729,6 +802,8 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                             utterance_id = public.active()
                             text = str(event.get("text") or "")
                             source_text[utterance_id] = text
+                            if public.log:
+                                public.log.partial(utterance_id, event.get("t"), text)
                             await socket.send_json(public.result(
                                 utterance_id, text, translation_text.get(utterance_id, ""), False
                             ))
@@ -736,6 +811,8 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                             upstream_id = int(event.get("utterance_id", 0))
                             utterance_id = public.finish_active()
                             upstream_to_public[upstream_id] = utterance_id
+                            if public.log:
+                                public.log.final_from_asr(utterance_id, event)
                             source_text[utterance_id] = str(event.get("text") or "")
                             if isinstance(event.get("text_no_itn"), str):
                                 raw_source_text[utterance_id] = event["text_no_itn"]
@@ -748,7 +825,10 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                                     utterance_id, "", "unavailable", error="translation service unavailable"
                                 )
                         elif kind == "error":
-                            await _send_error(socket, public, str(event.get("message") or "Nemotron error"))
+                            message = str(event.get("message") or "Nemotron error")
+                            if public.log:
+                                public.log.error(message)
+                            await _send_error(socket, public, message)
                         elif kind == "session_ended" and closing:
                             asr_ended = True
                             if not translation_up:
@@ -899,19 +979,21 @@ async def asr_gateway(socket: WebSocket) -> None:
         if opening.get("type") != "session.start":
             raise ProtocolError("the first message must be type=session.start")
         public = _start_session(opening)
+        dss_logging.bind(assessment_id=public.assessment_id, session_id=public.session_id,
+                         language=public.language)
         if not ADMISSION.try_enter():
             outcome = "queue_full"
             queued_at = time.monotonic()
             if ADMISSION.can_queue():
-                observe("gateway.session_queued", position=len(ADMISSION.waiting) + 1,
+                observe("gateway.session_queued", main=True, position=len(ADMISSION.waiting) + 1,
                         active_sessions=ADMISSION.active, session_id=public.session_id)
                 outcome, held, pending = await _wait_in_queue(socket)
             waited_ms = round((time.monotonic() - queued_at) * 1000)
             if outcome == "gone":
-                observe("gateway.session_left_queue", waited_ms=waited_ms, session_id=public.session_id)
+                observe("gateway.session_left_queue", main=True, waited_ms=waited_ms, session_id=public.session_id)
                 return
             if outcome != "admitted":
-                observe("gateway.session_rejected", reason=outcome, waited_ms=waited_ms,
+                observe("gateway.session_rejected", main=True, reason=outcome, waited_ms=waited_ms,
                         active_sessions=ADMISSION.active, queued_sessions=len(ADMISSION.waiting),
                         max_active_sessions=ADMISSION.limit, max_queued_sessions=ADMISSION.max_queued)
                 await socket.send_json({
@@ -920,16 +1002,13 @@ async def asr_gateway(socket: WebSocket) -> None:
                 })
                 await socket.close(code=1013)
                 return
-            observe("gateway.session_admitted", waited_ms=waited_ms, session_id=public.session_id)
+            observe("gateway.session_admitted", main=True, waited_ms=waited_ms, session_id=public.session_id)
             socket = QueuedSocket(socket, held, pending)  # type: ignore[assignment]
         admitted = True
-        _event_log(
-            "session_started",
-            assessment_id=public.assessment_id,
-            session_id=public.session_id,
-            asr_type=public.asr_type,
-            language=public.language,
-        )
+        public.log = SessionLog()
+        dss_logging.bind(assessment_utterance=_next_assessment_utterance(public.assessment_id))
+        _event_log("session.start", asr_type=public.asr_type, endpointing=public.endpointing,
+                   active_sessions=ADMISSION.active)
         await socket.send_json({
             "type": "session.started",
             "request_id": current_request_id(),
@@ -972,11 +1051,14 @@ async def asr_gateway(socket: WebSocket) -> None:
         if spool:
             spool.cleanup()
         if admitted and public:
-            _event_log("session_closed", assessment_id=public.assessment_id, session_id=public.session_id)
+            if public.log:
+                public.log.end(public.next_utterance_id - 1)
+            else:
+                _event_log("session.end")
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    uvicorn.run(app, host=SETTINGS.host, port=SETTINGS.port, access_log=False)
+    dss_logging.setup("gateway")
+    uvicorn.run(app, host=SETTINGS.host, port=SETTINGS.port, access_log=False, log_config=None)

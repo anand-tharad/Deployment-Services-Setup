@@ -18,6 +18,8 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      additional_contexts:
+        observability: ../../common
       args:
         CUDA_ARCH: ${CUDA_ARCH:?run ./docker/build.sh instead of docker compose build directly, or export CUDA_ARCH yourself (nvidia-smi --query-gpu=compute_cap --format=csv,noheader, dot removed)}
         CUDA_VERSION: ${CUDA_VERSION:-13.0.0}

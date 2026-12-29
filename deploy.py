@@ -267,6 +267,7 @@ def configure(config, base, *, for_dotenv=False):
         "GATEWAY_MAX_ACTIVE_SESSIONS": str(max_sessions),
         "GATEWAY_MAX_QUEUED_SESSIONS": str(max_queued),
         "GATEWAY_QUEUE_TIMEOUT_S": str(queue_timeout),
+        "LOG_DIR": str(path_at(base, gateway.get("log_dir", ROOT / "gateway/docker/logs"))),
     }
     if mps_enabled:
         # One MPS daemon for the stack's GPU processes (asr/docker/docker-compose.mps.yml).
@@ -359,7 +360,10 @@ def deploy(args, env_file):
             raise ValueError(f"Hindi ITN export did not produce all FAR files in {grammar_dir}")
     for env in services.values():
         if "LOG_DIR" in env:
-            Path(env["LOG_DIR"]).mkdir(parents=True, exist_ok=True)
+            log_dir = Path(env["LOG_DIR"])
+            log_dir.mkdir(parents=True, exist_ok=True)
+            if log_dir.stat().st_uid == os.getuid():
+                log_dir.chmod(0o777)  # the containers write as uid 1000
     mps_dir = services["asr"].get("MPS_DIR")
     if mps_dir:
         prepare_mps_dir(mps_dir)

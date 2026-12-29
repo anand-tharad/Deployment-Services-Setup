@@ -31,7 +31,15 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
-def configure(level: str = "INFO", json_logs: bool = False) -> None:
+def configure(level: str = "INFO", json_logs: bool = False, service: str | None = None) -> None:
+    try:
+        import dss_logging  # common/dss_logging.py, copied in by the Dockerfile
+    except ImportError:
+        dss_logging = None
+    if dss_logging is not None and service:
+        # Per-utterance engine lines go to the trace file; the main log gets one final per utterance.
+        dss_logging.setup(service, trace_only=("uvicorn.error", "uvicorn.access", "translate.engine"))
+        return
     handler = logging.StreamHandler(sys.stderr)
     if json_logs:
         handler.setFormatter(JsonFormatter())

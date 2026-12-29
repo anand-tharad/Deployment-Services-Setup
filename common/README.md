@@ -19,6 +19,52 @@ transcript and translation text. Audio contents are never recorded by this
 instrumentation. The ASR final-send record includes `punctuation_stage_ms`
 when the adapter runs.
 
+## Log files (dss_logging.py)
+
+Gateway, ASR and translation write the same JSON line format through
+`dss_logging.py`. The bridge does not; it keeps the plain transport lines.
+
+- **Fields.** Every line starts with `ts` (IST, `+05:30`), `level`,
+  `service`, `event`, `assessment_id`, `assessment_utterance`, `session_id`,
+  `utterance_id`, `language`, `request_id` and `t` (audio seconds). A field is
+  `null` when unknown.
+- **Shared session fields.** The gateway binds `assessment_id`, its own
+  `session_id`, `language` and `assessment_utterance`, and sends them to ASR
+  and translation as `X-Assessment-ID`, `X-Gateway-Session`, `X-Language`
+  and `X-Assessment-Utterance`. A service's own session id is logged as
+  `service_session_id`.
+- **`assessment_utterance`.** The app opens one session per utterance, so
+  `utterance_id` is 1 in almost every session. The gateway counts sessions per
+  assessment since it started; entries idle for a day are dropped, and the
+  count restarts at 1 after a gateway restart.
+- **Two files per process in `LOG_DIR`** (`/app/logs`, mounted from each
+  service's `logs/` folder):
+  - `<service>-YYYY-MM-DD.jsonl`, the **main** log: session start and end,
+    partials only when the text changes, a `no_change` line for each
+    stretch without new text (`from_t`, `to_t`, number of partials), one
+    `final` per utterance with text, raw text, translation and status, each
+    error message once plus `error_repeated` counts, queue events, and
+    warnings. Health-check and other library lines (for example httpx) stay
+    here too.
+  - `<service>-trace-YYYY-MM-DD.jsonl`, the **trace** log: every line,
+    including each message sent and received in full. Always on, for looking
+    into a single session.
+- **Rotation.** When the IST day changes, the previous day's file is gzipped
+  (`.jsonl.gz`); files left from before a restart are gzipped at start-up.
+  Nothing is ever deleted. If a `.gz` for that day already exists, the new
+  lines are appended as a second gzip member (`zcat` reads both).
+- **Console.** `docker logs` shows the main lines, plus the engine's own
+  stderr lines (RC6, native ITN), which are unchanged.
+- **Failure.** If `LOG_DIR` is not writable, the service logs to the console
+  only. If a write fails later, that file stops and the service keeps running.
+- **Messages to the app are not changed** by any of this, including repeated
+  errors, which are only deduplicated in the log.
+
+```bash
+zcat logs/gateway-2026-12-29.jsonl.gz | grep '"assessment_id": "53185"'
+grep '"event": "final"' logs/gateway-$(date +%F).jsonl
+```
+
 ## Test and follow a request
 
 ```bash
