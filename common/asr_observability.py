@@ -113,8 +113,10 @@ class TransportObservability:
         self.app = app
         self.service = service
         self.perimeter = perimeter
-        # Outgoing message types that also get a compact line in the main log.
-        self.main_types = set(main_types)
+        # Outgoing message types that also get a compact line in the main log: {type: event name},
+        # or a list of types (event = type with its first "_" as ".").
+        self.main_types = dict(main_types) if isinstance(main_types, dict) else {
+            kind: kind.replace("_", ".", 1) for kind in main_types}
 
     async def __call__(self, scope, receive, send):
         protocol = scope["type"]
@@ -192,7 +194,7 @@ class TransportObservability:
                 )
                 observe("websocket.send", payload=payload, **fields)
                 if isinstance(payload, dict) and payload.get("type") in self.main_types:
-                    observe(str(payload["type"]).replace("_", ".", 1), main=True,
+                    observe(self.main_types[payload["type"]], main=True,
                             **{k: v for k, v in payload.items()
                                if k not in ("type", "session_id", "sequence") and isinstance(v, (str, int, float, bool))})
             elif kind == "websocket.close":

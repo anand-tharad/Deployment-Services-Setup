@@ -252,17 +252,24 @@ def _next_assessment_utterance(assessment_id: str) -> int:
 
 
 class SessionLog:
-    """Main-log lines of one session: partials only when the text changes, one no_change line per
-    stretch without new text, one final line per utterance, each error message once."""
+    """Main-log lines of one session, named by stream so each can be grepped on its own:
+    asr.* what came from ASR (Hindi, only when it changes; asr.no_change per stretch without new text),
+    nmt.* what came from translation (English, only when it changes),
+    kiosk.* what the kiosk received (text + translation, only when either changes; one kiosk.final
+    per utterance), session.* and error lines as before. Each error message is logged once."""
 
     def __init__(self) -> None:
         self.started = time.monotonic()
         self.span: dict[int, list[Any]] = {}  # utterance -> [text, from_t, to_t, repeats]
-        self.partials = self.quiet = self.finals = 0
+        self.partials = self.quiet = self.finals = self.nmt_partials = self.kiosk_partials = 0
         self.errors: dict[str, int] = {}
         self.asr_final: dict[int, dict[str, Any]] = {}
+        self.last_t: dict[int, Any] = {}  # utterance -> audio time of the latest ASR partial
+        self.nmt_last: dict[int, str] = {}
+        self.kiosk_last: dict[int, tuple[str, str]] = {}
 
     def partial(self, utterance_id: int, t: Any, text: str) -> None:
+        self.last_t[utterance_id] = t
         span = self.span.get(utterance_id)
         if span is not None and span[0] == text:
             span[2], span[3] = t, span[3] + 1
@@ -271,14 +278,28 @@ class SessionLog:
         self.span[utterance_id] = [text, t, t, 0]
         if text:
             self.partials += 1
-            _event_log("partial", utterance_id=utterance_id, t=t, text=text)
+            _event_log("asr.partial", utterance_id=utterance_id, t=t, text=text)
 
     def close_span(self, utterance_id: int) -> None:
         span = self.span.pop(utterance_id, None)
         if span is not None and (span[3] or not span[0]):
             self.quiet += 1
-            _event_log("no_change", utterance_id=utterance_id, from_t=span[1], to_t=span[2],
+            _event_log("asr.no_change", utterance_id=utterance_id, from_t=span[1], to_t=span[2],
                        partials=span[3] + 1, text=span[0])
+
+    def nmt_partial(self, utterance_id: int, translation: str) -> None:
+        if translation and translation != self.nmt_last.get(utterance_id):
+            self.nmt_last[utterance_id] = translation
+            self.nmt_partials += 1
+            _event_log("nmt.partial", utterance_id=utterance_id, t=self.last_t.get(utterance_id), translation=translation)
+
+    def kiosk_partial(self, utterance_id: int, body: dict[str, Any]) -> None:
+        shown = (str(body.get("text") or ""), str(body.get("translation") or ""))
+        if any(shown) and shown != self.kiosk_last.get(utterance_id):
+            self.kiosk_last[utterance_id] = shown
+            self.kiosk_partials += 1
+            _event_log("kiosk.partial", utterance_id=utterance_id, t=self.last_t.get(utterance_id),
+                       text=shown[0], translation=shown[1])
 
     def final_from_asr(self, utterance_id: int, event: dict[str, Any]) -> None:
         self.close_span(utterance_id)
@@ -292,7 +313,7 @@ class SessionLog:
         asr = self.asr_final.pop(utterance_id, {})
         received = asr.pop("received", None)
         fields = {k: body.get(k) for k in ("text", "raw_text", "translation", "translation_status", "translation_error")}
-        _event_log("final", utterance_id=utterance_id, **fields, **asr,
+        _event_log("kiosk.final", utterance_id=utterance_id, **fields, **asr,
                    translation_ms=round((time.monotonic() - received) * 1000) if received else None,
                    **({"tail_after_close": True} if tail_after_close else {}))
 
@@ -308,7 +329,8 @@ class SessionLog:
             if count > 1:
                 observe("error_repeated", main=True, message=message, count=count)
         _event_log("session.end", utterances=utterances, finals=self.finals, partials_logged=self.partials,
-                   no_change_spans=self.quiet, errors=sum(self.errors.values()),
+                   no_change_spans=self.quiet, nmt_partials=self.nmt_partials, kiosk_partials=self.kiosk_partials,
+                   errors=sum(self.errors.values()),
                    duration_s=round(time.monotonic() - self.started, 3))
 
 
@@ -602,7 +624,7 @@ async def _run_batch(socket: WebSocket, public: PublicSession, spool: PcmSpool) 
             body["translation_error"] = error_detail
         await socket.send_json(body)
         _event_log(
-            "final",
+            "kiosk.final",
             utterance_id=utterance_id,
             asr_type=public.asr_type,
             text=body.get("text"),
@@ -804,9 +826,10 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                             source_text[utterance_id] = text
                             if public.log:
                                 public.log.partial(utterance_id, event.get("t"), text)
-                            await socket.send_json(public.result(
-                                utterance_id, text, translation_text.get(utterance_id, ""), False
-                            ))
+                            body = public.result(utterance_id, text, translation_text.get(utterance_id, ""), False)
+                            await socket.send_json(body)
+                            if public.log:
+                                public.log.kiosk_partial(utterance_id, body)
                         elif kind == "final_transcript":
                             upstream_id = int(event.get("utterance_id", 0))
                             utterance_id = public.finish_active()
@@ -850,12 +873,17 @@ async def _stream(socket: WebSocket, public: PublicSession) -> None:
                             pass  # its final already went out; a preview now would regress it
                         elif kind == "translation_partial":
                             translation_text[utterance_id] = _join_translation(event)
-                            await socket.send_json(public.result(
+                            if public.log:
+                                public.log.nmt_partial(utterance_id, translation_text[utterance_id])
+                            body = public.result(
                                 utterance_id,
                                 source_text.get(utterance_id, str(event.get("source_text") or "")),
                                 translation_text[utterance_id],
                                 False,
-                            ))
+                            )
+                            await socket.send_json(body)
+                            if public.log:
+                                public.log.kiosk_partial(utterance_id, body)
                         elif kind == "translation_final":
                             text = str(event.get("source_text") or source_text.get(utterance_id, ""))
                             translation = str(event.get("translation") or "")

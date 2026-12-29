@@ -59,7 +59,8 @@ log = logging.getLogger("translate.service")
 
 app = FastAPI(title="indic-translate-stream", version="0.1.0")
 app.add_middleware(TransportObservability, service="translation",
-                   main_types=("translation_session_started", "translation_final", "translation_error"))
+                   main_types={"translation_session_started": "nmt.session_started",
+                               "translation_final": "nmt.final", "translation_error": "nmt.error"})
 _state: dict[str, Any] = {"config": None, "backend": None}
 
 

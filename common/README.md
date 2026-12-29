@@ -40,16 +40,28 @@ Gateway, ASR and translation write the same JSON line format through
 - **Two files per process in `LOG_DIR`** (`/app/logs`, mounted from each
   service's `logs/` folder):
   - `<service>-YYYY-MM-DD.jsonl`, the **main** log: session start and end,
-    partials only when the text changes, a `no_change` line for each
-    stretch without new text (`from_t`, `to_t`, number of partials), one
-    `final` per utterance with text, raw text, translation and status, each
-    error message once plus `error_repeated` counts, queue events, and
-    warnings. Health-check lines (httpx `GET`) and start-up lines stay here;
+    each error message once plus `error_repeated` counts, queue events,
+    warnings, and the lines below. Health-check lines (httpx `GET`) and start-up lines stay here;
     per-request lines (httpx `POST`, translation session open and
     disconnect, ASR close on a normal disconnect) go to the trace log only.
   - `<service>-trace-YYYY-MM-DD.jsonl`, the **trace** log: every line,
     including each message sent and received in full. Always on, for looking
     into a single session.
+- **Gateway event names say which stream a line is about**, so each can be
+  grepped on its own (`grep '"event": "kiosk.'`):
+
+  | Event | Written when | Text fields |
+  | --- | --- | --- |
+  | `asr.partial` | the Hindi from ASR changes | `text` |
+  | `asr.no_change` | after a stretch with no new Hindi (`from_t`, `to_t`, `partials`) | `text` |
+  | `nmt.partial` | the English from translation changes | `translation` |
+  | `kiosk.partial` | the kiosk gets a new Hindi or English | `text`, `translation` |
+  | `kiosk.final` | the final goes to the kiosk, one per utterance | `text`, `raw_text`, `translation`, `translation_status`, ASR source, `translation_ms` |
+
+  `t` on `nmt.partial` and `kiosk.partial` is the audio time of the latest
+  ASR partial. `session.end` counts each kind. ASR logs `session.start`,
+  `final`, `error`, `session.end`; translation logs `nmt.session_started`,
+  `nmt.final`, `nmt.error`.
 - **Rotation.** When the IST day changes, the previous day's file is gzipped
   (`.jsonl.gz`); files left from before a restart are gzipped at start-up.
   Nothing is ever deleted. If a `.gz` for that day already exists, the new
@@ -63,7 +75,7 @@ Gateway, ASR and translation write the same JSON line format through
 
 ```bash
 zcat logs/gateway-2026-12-29.jsonl.gz | grep '"assessment_id": "53185"'
-grep '"event": "final"' logs/gateway-$(date +%F).jsonl
+grep '"event": "kiosk.' logs/gateway-$(date +%F).jsonl   # what the kiosk received
 ```
 
 ## Test and follow a request
